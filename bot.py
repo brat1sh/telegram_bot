@@ -70,10 +70,12 @@ CITY_PATTERNS = (
     r"желт\w*\s+вод\w*",   # ЖЕЛТЫЕ ВОДЫ (русское написание)
 )
 
-# Свой адрес: ловим в любом падеже и написании, но число 80 должно стоять
-# отдельно, чтобы «805» не считалось совпадением.
+# Свой адрес: точный номер дома или диапазон, включающий его
+# («Михайла Грушевського, 24-80»). Диапазон ищется в пределах одного
+# перечисления — до «;» или конца строки.
 ADDRESS_TEXT = "Михайла Грушевського 80"
-ADDRESS_RE = re.compile(r"грушев\w*[^0-9\n]{0,20}80(?![0-9])")
+ADDRESS_STREET_RE = re.compile(r"грушев\w*[^\n;]{0,80}")
+ADDRESS_HOUSE = 80
 
 # Признаки того, что отключение объявлено на всю область, а не на город.
 REGION_PATTERNS = (
@@ -305,7 +307,7 @@ def find_match(text: str) -> Match | None:
         if found:
             return Match(kind="queue", reason=f"очередь «{found.group(0)}»")
 
-    if ADDRESS_RE.search(haystack) and (
+    if is_own_address(haystack) and (
         any(re.search(pattern, haystack) for pattern in CITY_PATTERNS)
         or not ANY_CITY_PATTERN.search(text)
     ):
@@ -335,6 +337,18 @@ def find_match(text: str) -> Match | None:
 
     # Экстренное отключение по чужому городу — не наше дело.
     return None
+
+
+def is_own_address(haystack: str) -> bool:
+    """Есть ли дом 80 — точно или внутри диапазона вроде «24-80»."""
+    for street in ADDRESS_STREET_RE.finditer(haystack):
+        for token in re.findall(r"\d+(?:\s*[-–]\s*\d+)?", street.group(0)):
+            parts = [int(p) for p in re.split(r"[-–]", token) if p.strip().isdigit()]
+            if len(parts) == 1 and parts[0] == ADDRESS_HOUSE:
+                return True
+            if len(parts) == 2 and parts[0] <= ADDRESS_HOUSE <= parts[1]:
+                return True
+    return False
 
 
 def is_emergency_announcement(haystack: str) -> bool:

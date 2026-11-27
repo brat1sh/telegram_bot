@@ -1,21 +1,25 @@
 /**
- * Мониторинг канала @cek_info для очереди 1.2 (Cloudflare Worker + Durable Object).
+ * Мониторинг Telegram-каналов для очереди 1.2 и своего адреса.
  *
- * Почему Durable Object, а не KV: KV согласуется с задержкой до 60 секунд,
- * поэтому следующий запуск мог прочитать старое состояние и отправить тот же
- * пост повторно. Durable Object даёт строгую согласованность, а его запросы
- * выполняются последовательно — гонок между запусками тоже нет.
+ * Источники:
+ *   cek_info — графики очередей, экстренные отключения и адрес;
+ *   zhv_rada — только упоминания своего адреса (міськрада).
+ *
+ * Состояние — Durable Object (строгая согласованность), отдельный
+ * last_seen для каждого канала. Проверки выполняются последовательно.
  *
  * Режимы (GET ?mode=...):
- *   check  — обычная проверка (по умолчанию)
- *   dry    — только показать, что было бы отправлено, без отправки и записи
- *   status — состояние и журнал последних отправок
- *   reset  — сбросить состояние (следующий запуск запомнит последний пост)
+ *   status   — состояние по каналам и журнал отправок
+ *   dry      — показать, что было бы отправлено, без отправки и записи
+ *   selftest — проверки фильтров на типовых формулировках
+ *   peek     — текст конкретного поста: ?mode=peek&channel=cek_info&id=4448
+ *   reset    — сбросить состояние (все каналы или ?channel=...)
  */
 
-const CHANNEL = 'cek_info';
-const PAGE_URL = 'https://t.me/s/' + CHANNEL;
-const MARKER = 'data-post="' + CHANNEL + '/';
+const SOURCES = [
+  { channel: 'cek_info', rules: 'full' },      // очередь + адрес + экстренные
+  { channel: 'zhv_rada', rules: 'address' },   // только свой адрес
+];
 
 const ICON = '⚡️';
 const QUEUE_NAME = '1.2';
@@ -24,15 +28,11 @@ const HEADER_CHANGES = 'Зміни в черзі ' + QUEUE_NAME;
 const HEADER_SCHEDULE_CANCELLED = 'Скасування графіка';
 const HEADER_EMERGENCY = 'Екстрені відключення';
 const HEADER_EMERGENCY_CANCELLED = 'Скасування екстрених відключень';
-const HEADER_ADDRESS = 'Ваша адреса — Михайла Грушевського 80';
+const ADDRESS_TEXT = 'Михайла Грушевського 80';
+const HEADER_ADDRESS = 'Ваша адреса — ' + ADDRESS_TEXT;
 
-// Адрес ищется в любом падеже и написании: «М. Грушевського, 80»,
-// «вул. Михайла Грушевського 80», «Грушевского 80». Число 80 должно
-// стоять отдельно, чтобы «805» не считалось совпадением.
-const ADDRESS_RE = /грушев\p{L}*[^0-9\n]{0,20}80(?![0-9])/u;
-
-// Очередь ищется так, чтобы не ловить посторонние числа:
-// «1.2» / «1,2» — но не «1.25»; дефисные варианты — только рядом со словом «черга».
+// --- Очередь -------------------------------------------------------------
+// «1.2» / «1,2», но не «1.25»; дефисные варианты — только рядом со словом «черга».
 const QUEUE_RES = [
   /1[.,]2\s*черг/u,
   /черг\p{L}*\s*1[.,]2/u,
@@ -41,16 +41,16 @@ const QUEUE_RES = [
   /черг\p{L}*\s*1[-–]2/u,
 ];
 
-// Экстренное отключение — это объявление, а не любое упоминание слов.
-// Ловим только формулировки вида «застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ»
-// или «скасування ЕКСТРЕНИХ ВІДКЛЮЧЕНЬ», чтобы не реагировать на посты
-// вроде «алгоритм дій під час екстрених відключень».
+// --- Экстренные отключения ----------------------------------------------
+// Только объявления, а не упоминания в инструкциях.
 const EMERGENCY_ACTION_RES = [
   /(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)\p{L}*[^.!?\n]{0,50}(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)/u,
   /(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)\p{L}*[^.!?\n]{0,50}(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)/u,
 ];
 const EMERGENCY_PHRASE_RE = /(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)/u;
 const EMERGENCY_HEADLINE_CHARS = 15;
+
+// --- Город ---------------------------------------------------------------
 const CITY_NAME = 'Жовті Води';
 const CITY_RE = /жовт\p{L}*\s+вод\p{L}*|желт\p{L}*\s+вод\p{L}*/u;
 const REGION_RES = [
@@ -61,6 +61,15 @@ const REGION_RES = [
   /дніпропетровськ\p{L}*\s+област/u,
 ];
 const ANY_CITY_RE = /(?:м\.|міст[оаі]|город[ае]?)\s*[А-ЯІЇЄҐA-Z]/i;
+
+// --- Адрес ---------------------------------------------------------------
+// Дом 80 считается совпавшим и при точном номере, и внутри диапазона
+// («Михайла Грушевського, 24-80»). Диапазон ищется в пределах одного
+// перечисления — до «;» или конца строки.
+const ADDRESS_STREET_RE = /грушев\p{L}*[^\n;]{0,80}/gu;
+const ADDRESS_HOUSE = 80;
+
+// --- Прочее --------------------------------------------------------------
 const MONTHS = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня',
   'липня', 'серпня', 'вересня', 'жовтня', 'листопада', 'грудня'];
 const DATE_RE = new RegExp('(\\d{1,2})\\s+(' + MONTHS.join('|') + ')', 'i');
@@ -76,6 +85,8 @@ const PAGE_HEADERS = {
   'Accept-Language': 'uk,ru;q=0.9,en;q=0.8',
 };
 
+const stateKey = (channel) => 'last_seen:' + channel;
+
 export class Checker {
   constructor(state, env) {
     this.storage = state.storage;
@@ -85,16 +96,27 @@ export class Checker {
   async fetch(request) {
     const url = new URL(request.url);
     const mode = url.searchParams.get('mode') || 'check';
+    const only = url.searchParams.get('channel');
 
     if (mode === 'status') {
-      const lastSeen = (await this.storage.get('last_seen')) || 0;
+      const sources = {};
+      for (const source of SOURCES) {
+        sources[source.channel] = {
+          last_seen: await this.getLastSeen(source.channel),
+          rules: source.rules,
+        };
+      }
       const log = (await this.storage.get('sent_log')) || [];
-      return Response.json({ ok: true, last_seen: lastSeen, sent_log: log });
+      return Response.json({ ok: true, sources, sent_log: log });
     }
 
     if (mode === 'reset') {
-      await this.storage.delete('last_seen');
-      return Response.json({ ok: true, reset: true });
+      for (const source of SOURCES) {
+        if (!only || only === source.channel) {
+          await this.storage.delete(stateKey(source.channel));
+        }
+      }
+      return Response.json({ ok: true, reset: true, channel: only || 'all' });
     }
 
     if (mode === 'selftest') {
@@ -102,73 +124,102 @@ export class Checker {
     }
 
     if (mode === 'peek') {
+      const channel = only || SOURCES[0].channel;
       const id = Number(url.searchParams.get('id') || 0);
-      const res = await fetch(PAGE_URL, { headers: PAGE_HEADERS });
-      if (!res.ok) return Response.json({ ok: false, error: 'HTTP ' + res.status });
-      const html = await res.text();
-      const pos = findPositions(html).find((p) => p.id === id);
+      const html = await fetchPage(channel);
+      if (!html) return Response.json({ ok: false, error: 'страница недоступна' });
+      const pos = findPositions(html, channel).find((p) => p.id === id);
       if (!pos) return Response.json({ ok: false, error: 'пост не найден' });
-      return Response.json({ ok: true, id, text: extractText(html, pos.start, pos.end) });
+      return Response.json({
+        ok: true, channel, id,
+        text: extractText(html, pos.start, pos.end),
+      });
     }
 
-    const result = await this.check(mode);
-    return Response.json(result);
+    const results = [];
+    for (const source of SOURCES) {
+      if (only && only !== source.channel) continue;
+      results.push(await this.checkSource(source, mode));
+    }
+    return Response.json({ ok: true, results });
   }
 
-  async check(mode) {
-    const res = await fetch(PAGE_URL, { headers: PAGE_HEADERS });
-    if (!res.ok) return { ok: false, error: 'HTTP ' + res.status };
+  async getLastSeen(channel) {
+    const key = stateKey(channel);
+    let value = await this.storage.get(key);
+    if (value === undefined && channel === SOURCES[0].channel) {
+      // Совместимость с прежним состоянием, когда канал был один.
+      const legacy = await this.storage.get('last_seen');
+      if (legacy !== undefined) {
+        await this.storage.put(key, legacy);
+        value = legacy;
+      }
+    }
+    return Number(value || 0);
+  }
 
-    const html = await res.text();
-    const positions = findPositions(html);
-    if (!positions.length) return { ok: false, error: 'посты не найдены' };
+  async checkSource(source, mode) {
+    const html = await fetchPage(source.channel);
+    if (!html) return { channel: source.channel, ok: false, error: 'страница недоступна' };
+
+    const positions = findPositions(html, source.channel);
+    if (!positions.length) {
+      return { channel: source.channel, ok: false, error: 'посты не найдены' };
+    }
 
     const newest = positions[positions.length - 1].id;
-    const stored = Number((await this.storage.get('last_seen')) || 0);
+    const stored = await this.getLastSeen(source.channel);
 
     if (!stored && mode !== 'dry') {
-      await this.storage.put('last_seen', newest);
-      return { ok: true, first_run: true, newest };
+      await this.storage.put(stateKey(source.channel), newest);
+      return { channel: source.channel, ok: true, first_run: true, newest };
     }
 
     const fresh = positions.filter((p) => p.id > stored);
-    if (!fresh.length) return { ok: true, newest, last_seen: stored, new_posts: 0 };
+    if (!fresh.length) {
+      return { channel: source.channel, ok: true, newest, last_seen: stored, new_posts: 0 };
+    }
 
     const sent = [];
     const failed = [];
 
     for (const pos of fresh) {
-      const post = { id: pos.id, text: extractText(html, pos.start, pos.end) };
-      const kind = findMatch(post.text);
+      const text = extractText(html, pos.start, pos.end);
+      const kind = source.rules === 'address'
+        ? (isOwnAddress(text) ? 'address' : null)
+        : findMatch(text);
       if (!kind) continue;
 
-      const header = buildHeader(post.text, kind);
-      const text = buildMessage(post, header);
+      const header = buildHeader(text, kind);
+      const message = buildMessage({ id: pos.id, text }, header, source.channel);
 
       if (mode === 'dry') {
-        sent.push({ id: post.id, header, preview: text.slice(0, 120) });
+        sent.push({ channel: source.channel, id: pos.id, header });
         continue;
       }
 
-      const ok = await sendTelegram(this.env, text);
+      const ok = await sendTelegram(this.env, message);
       if (!ok) {
-        failed.push(post.id);
+        failed.push(pos.id);
         continue;
       }
 
-      sent.push({ id: post.id, header });
+      sent.push({ channel: source.channel, id: pos.id, header });
       const log = (await this.storage.get('sent_log')) || [];
-      log.push({ id: post.id, at: new Date().toISOString(), header });
+      log.push({ channel: source.channel, id: pos.id, at: new Date().toISOString(), header });
       await this.storage.put('sent_log', log.slice(-LOG_LIMIT));
     }
 
     if (mode !== 'dry') {
       let target = newest;
       if (failed.length) target = Math.min(...failed) - 1;
-      if (target > stored) await this.storage.put('last_seen', target);
+      if (target > stored) await this.storage.put(stateKey(source.channel), target);
     }
 
-    return { ok: true, newest, last_seen: stored, new_posts: fresh.length, sent, failed };
+    return {
+      channel: source.channel, ok: true, newest, last_seen: stored,
+      new_posts: fresh.length, sent, failed,
+    };
   }
 }
 
@@ -179,14 +230,12 @@ export default {
 
   async fetch(request, env) {
     const url = new URL(request.url);
-    const search = url.search || '?mode=status';
-    return run(env, search);
+    return run(env, url.search || '?mode=status');
   },
 };
 
 async function run(env, search) {
-  const id = env.CHECKER.idFromName('cek');
-  const stub = env.CHECKER.get(id);
+  const stub = env.CHECKER.get(env.CHECKER.idFromName('cek'));
   try {
     return await stub.fetch('https://do/run' + search);
   } catch (e) {
@@ -194,15 +243,22 @@ async function run(env, search) {
   }
 }
 
-function findPositions(html) {
+async function fetchPage(channel) {
+  const res = await fetch('https://t.me/s/' + channel, { headers: PAGE_HEADERS });
+  if (!res.ok) return null;
+  return res.text();
+}
+
+function findPositions(html, channel) {
+  const marker = 'data-post="' + channel + '/';
   const found = [];
   let from = 0;
   while (true) {
-    const at = html.indexOf(MARKER, from);
+    const at = html.indexOf(marker, from);
     if (at === -1) break;
-    const rest = html.slice(at + MARKER.length, at + MARKER.length + 12);
+    const rest = html.slice(at + marker.length, at + marker.length + 12);
     const m = rest.match(/^(\d+)/);
-    from = at + MARKER.length;
+    from = at + marker.length;
     if (!m) continue;
     const id = Number(m[1]);
     if (found.some((p) => p.id === id)) continue;
@@ -224,8 +280,7 @@ function extractText(html, start, end) {
   let s = m[1].replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '');
   s = unescapeHtml(s);
 
-  // Сохраняем пустые строки: в исходном посте ими разделены абзацы.
-  // Несколько пустых строк подряд схлопываем в одну, края обрезаем.
+  // Пустые строки сохраняем: ими в исходном посте разделены абзацы.
   const lines = [];
   for (const raw of s.split('\n')) {
     const line = raw.trim();
@@ -251,13 +306,30 @@ function unescapeHtml(s) {
     .replace(/&amp;/g, '&');
 }
 
+function isOwnAddress(text) {
+  const low = text.toLowerCase();
+  ADDRESS_STREET_RE.lastIndex = 0;
+  let m;
+  while ((m = ADDRESS_STREET_RE.exec(low)) !== null) {
+    const numbers = m[0].match(/\d+(?:\s*[-–]\s*\d+)?/g) || [];
+    for (const token of numbers) {
+      const parts = token.split(/[-–]/).map((p) => Number(p.trim()));
+      if (parts.length === 1 && parts[0] === ADDRESS_HOUSE) return true;
+      if (parts.length === 2 && parts[0] <= ADDRESS_HOUSE && ADDRESS_HOUSE <= parts[1]) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function findMatch(text) {
   const low = text.toLowerCase();
 
   if (QUEUE_RES.some((re) => re.test(low))) return 'queue';
 
   // Адрес: свой город (или город не указан вообще), иначе чужая улица.
-  if (ADDRESS_RE.test(low) && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) {
+  if (isOwnAddress(text) && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) {
     return 'address';
   }
 
@@ -269,35 +341,9 @@ function findMatch(text) {
 }
 
 function isEmergencyAnnouncement(low) {
-  // Либо рядом с фразой стоит действие, либо фраза открывает пост.
   if (EMERGENCY_ACTION_RES.some((re) => re.test(low))) return true;
   const idx = low.search(EMERGENCY_PHRASE_RE);
   return idx !== -1 && idx < EMERGENCY_HEADLINE_CHARS;
-}
-
-// Проверка фильтров на типовых формулировках (?mode=selftest).
-const SELFTEST_CASES = [
-  ['🔹 Черга 1.2\n08:00-12:00', 'queue'],
-  ['1.2\n00:00-01:00', 'queue'],
-  ['Шановні споживачі м. ДНІПРО! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', null],
-  ['Шановні мешканці м. ЖОВТІ ВОДИ! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_city'],
-  ['м. Жовті Води: скасовуються ЕКСТРЕНІ відключення', 'emergency_city'],
-  ['Шановні споживачі! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_region'],
-  ['Алгоритм дій. Можливі блекаути, екстрені відключення та аварійні ситуації.', null],
-  ['Увага! Екстрені відключення!', 'emergency_region'],
-  ['Протягом 1-2 годин подачу відновлять.', null],
-  ['Планові роботи у м. ЖОВТІ ВОДИ на 16 листопада за адресами: вул. М. Грушевського, 80', 'address'],
-  ['Планові роботи у м. ДНІПРО на 16 листопада за адресами: вул. Грушевського, 80', null],
-  ['вул. Михайла Грушевського 805', null],
-  ['черга 2.1 і 3.2', null],
-  ['Планові роботи у м. ЖОВТІ ВОДИ на 16 листопада', null],
-];
-
-function selftest() {
-  return SELFTEST_CASES.map(([text, expected]) => {
-    const got = findMatch(text);
-    return { text: text.split('\n')[0].slice(0, 60), expected, got, ok: got === expected };
-  });
 }
 
 function buildHeader(postText, kind) {
@@ -319,8 +365,8 @@ function buildHeader(postText, kind) {
   return `${ICON} ${base} — ${scope}`;
 }
 
-function buildMessage(post, header) {
-  const url = `https://t.me/${CHANNEL}/${post.id}`;
+function buildMessage(post, header, channel) {
+  const url = `https://t.me/${channel}/${post.id}`;
   const text = `${header}\n\n${post.text}\n\n${url}`;
   if (text.length <= MAX_LEN) return text;
 
@@ -334,16 +380,38 @@ async function sendTelegram(env, text) {
   const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: env.CHAT_ID,
-      text,
-      disable_web_page_preview: true,
-    }),
+    body: JSON.stringify({ chat_id: env.CHAT_ID, text, disable_web_page_preview: true }),
   });
-
   if (res.ok) return true;
 
   const body = await res.text();
   console.log('telegram_error', res.status, body.slice(0, 300));
   return false;
+}
+
+// Проверка фильтров (?mode=selftest).
+const SELFTEST_CASES = [
+  ['🔹 Черга 1.2\n08:00-12:00', 'queue'],
+  ['1.2\n00:00-01:00', 'queue'],
+  ['Шановні споживачі м. ДНІПРО! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', null],
+  ['Шановні мешканці м. ЖОВТІ ВОДИ! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_city'],
+  ['м. Жовті Води: скасовуються ЕКСТРЕНІ відключення', 'emergency_city'],
+  ['Шановні споживачі! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_region'],
+  ['Алгоритм дій. Можливі блекаути, екстрені відключення та аварійні ситуації.', null],
+  ['Увага! Екстрені відключення!', 'emergency_region'],
+  ['Протягом 1-2 годин подачу відновлять.', null],
+  ['Планові роботи у м. ЖОВТІ ВОДИ за адресами: вул. М. Грушевського, 80', 'address'],
+  ['Планові роботи у м. ДНІПРО за адресами: вул. Грушевського, 80', null],
+  ['вул. Михайла Грушевського 805', null],
+  ['Відключені будинки: Авангардна, 123-131; Михайла Грушевського, 24-80; Ярослава Мудрого, 1-15', 'address'],
+  ['Відключені будинки: Михайла Грушевського, 2-8; Стовби, 2-6', null],
+  ['Відключені будинки: Михайла Грушевського, 8, 80, 82', 'address'],
+  ['черга 2.1 і 3.2', null],
+];
+
+function selftest() {
+  return SELFTEST_CASES.map(([text, expected]) => {
+    const got = findMatch(text);
+    return { text: text.split('\n')[0].slice(0, 60), expected, got, ok: got === expected };
+  });
 }

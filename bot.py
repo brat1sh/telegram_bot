@@ -32,26 +32,48 @@ POST_URL_TEMPLATE = f"https://t.me/{CHANNEL}/{{post_id}}"
 
 LAST_SEEN_FILE = Path("last_seen_id.txt")
 
-# Ключевые слова очереди. Сравнение идёт без учёта регистра,
-# как простая подстрока в тексте поста.
-KEYWORDS = (
-    "1.2 черга",
-    "1,2 черга",
-    "1.2",
-    "1,2",
-    "1-2",
-    "1–2",
+# Очередь ищется так, чтобы не ловить посторонние числа:
+# «1.2» / «1,2» — но не «1.25»; дефисные варианты — только рядом со словом «черга».
+QUEUE_PATTERNS = (
+    re.compile(r"1[.,]2\s*черг"),
+    re.compile(r"черг\w*\s*1[.,]2"),
+    re.compile(r"1[.,]2(?!\d)"),
+    re.compile(r"1[-–]2\s*черг"),
+    re.compile(r"черг\w*\s*1[-–]2"),
 )
 
 # Экстренные отключения касаются всего города, а не отдельной очереди,
 # поэтому у них своё правило: слово «екстрен» И упоминание своего города.
 # Канал пишет такие посты по разным городам, иначе придут чужие.
-EMERGENCY_KEYWORDS = ("екстрен", "экстрен", "аварійн", "аварийн")
+
+# Но ловим только объявления, а не любые упоминания: рядом с фразой должно
+# стоять действие («застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ»), либо фраза
+# открывает пост. Иначе пост-инструкция про «екстрені відключення» тоже уйдёт.
+EMERGENCY_ACTION_RES = (
+    re.compile(
+        r"(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|"
+        r"діють|тривають|почина|припин)\w*[^.!?\n]{0,50}"
+        r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)"
+    ),
+    re.compile(
+        r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)\w*[^.!?\n]{0,50}"
+        r"(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|"
+        r"діють|тривають|почина|припин)"
+    ),
+)
+EMERGENCY_PHRASE_RE = re.compile(r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)")
+EMERGENCY_HEADLINE_CHARS = 15
+
 CITY_NAME = "Жовті Води"
 CITY_PATTERNS = (
     r"жовт\w*\s+вод\w*",   # ЖОВТІ ВОДИ, у Жовтих Водах, мешканцям Жовтих Вод...
     r"желт\w*\s+вод\w*",   # ЖЕЛТЫЕ ВОДЫ (русское написание)
 )
+
+# Свой адрес: ловим в любом падеже и написании, но число 80 должно стоять
+# отдельно, чтобы «805» не считалось совпадением.
+ADDRESS_TEXT = "Михайла Грушевського 80"
+ADDRESS_RE = re.compile(r"грушев\w*[^0-9\n]{0,20}80(?![0-9])")
 
 # Признаки того, что отключение объявлено на всю область, а не на город.
 REGION_PATTERNS = (
@@ -77,6 +99,7 @@ HEADER_CHANGES = f"Зміни в черзі {QUEUE_NAME}"
 HEADER_SCHEDULE_CANCELLED = "Скасування графіка"
 HEADER_EMERGENCY = "Екстрені відключення"
 HEADER_EMERGENCY_CANCELLED = "Скасування екстрених відключень"
+HEADER_ADDRESS = f"Ваша адреса — {ADDRESS_TEXT}"
 
 # Первые символы поста описывают суть объявления, дальше идёт сам график.
 HEADLINE_CHARS = 250
@@ -271,16 +294,24 @@ def find_match(text: str) -> Match | None:
     """Решает, нужно ли отправлять этот пост, и почему.
 
     1. Упоминание очереди 1.2 — отправляем всегда.
-    2. Экстренное отключение: свой город, вся область или пост без города.
-    3. Экстренное отключение по чужому городу — пропускаем.
+    2. Свой адрес (в своём городе или без указания города).
+    3. Экстренное объявление: свой город, вся область или пост без города.
+    4. Экстренное отключение по чужому городу — пропускаем.
     """
     haystack = text.casefold()
 
-    for keyword in KEYWORDS:
-        if keyword.casefold() in haystack:
-            return Match(kind="queue", reason=f"очередь «{keyword}»")
+    for pattern in QUEUE_PATTERNS:
+        found = pattern.search(haystack)
+        if found:
+            return Match(kind="queue", reason=f"очередь «{found.group(0)}»")
 
-    if not any(word in haystack for word in EMERGENCY_KEYWORDS):
+    if ADDRESS_RE.search(haystack) and (
+        any(re.search(pattern, haystack) for pattern in CITY_PATTERNS)
+        or not ANY_CITY_PATTERN.search(text)
+    ):
+        return Match(kind="address", reason=f"адрес {ADDRESS_TEXT}")
+
+    if not is_emergency_announcement(haystack):
         return None
 
     if any(re.search(pattern, haystack) for pattern in CITY_PATTERNS):
@@ -306,6 +337,14 @@ def find_match(text: str) -> Match | None:
     return None
 
 
+def is_emergency_announcement(haystack: str) -> bool:
+    """Отличает объявление об экстренном отключении от простого упоминания."""
+    if any(pattern.search(haystack) for pattern in EMERGENCY_ACTION_RES):
+        return True
+    match = EMERGENCY_PHRASE_RE.search(haystack)
+    return bool(match) and match.start() < EMERGENCY_HEADLINE_CHARS
+
+
 def extract_date(text: str) -> str | None:
     """Достаёт дату из поста: «17 ЛИСТОПАДА» или None."""
     match = DATE_PATTERN.search(text[:HEADLINE_CHARS]) or DATE_PATTERN.search(text)
@@ -319,8 +358,10 @@ def build_header(post: Post, match: Match) -> str:
     headline = post.text[:HEADLINE_CHARS].casefold()
     cancelled = any(stem in headline for stem in CANCELLED_STEMS)
 
-    if match.kind == "queue":
-        if cancelled:
+    if match.kind in ("queue", "address"):
+        if match.kind == "address":
+            header = HEADER_ADDRESS
+        elif cancelled:
             header = HEADER_SCHEDULE_CANCELLED
         elif CHANGES_PATTERN.search(headline):
             header = HEADER_CHANGES

@@ -24,6 +24,12 @@ const HEADER_CHANGES = 'Зміни в черзі ' + QUEUE_NAME;
 const HEADER_SCHEDULE_CANCELLED = 'Скасування графіка';
 const HEADER_EMERGENCY = 'Екстрені відключення';
 const HEADER_EMERGENCY_CANCELLED = 'Скасування екстрених відключень';
+const HEADER_ADDRESS = 'Ваша адреса — Михайла Грушевського 80';
+
+// Адрес ищется в любом падеже и написании: «М. Грушевського, 80»,
+// «вул. Михайла Грушевського 80», «Грушевского 80». Число 80 должно
+// стоять отдельно, чтобы «805» не считалось совпадением.
+const ADDRESS_RE = /грушев\p{L}*[^0-9\n]{0,20}80(?![0-9])/u;
 
 // Очередь ищется так, чтобы не ловить посторонние числа:
 // «1.2» / «1,2» — но не «1.25»; дефисные варианты — только рядом со словом «черга».
@@ -250,6 +256,11 @@ function findMatch(text) {
 
   if (QUEUE_RES.some((re) => re.test(low))) return 'queue';
 
+  // Адрес: свой город (или город не указан вообще), иначе чужая улица.
+  if (ADDRESS_RE.test(low) && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) {
+    return 'address';
+  }
+
   if (!isEmergencyAnnouncement(low)) return null;
   if (CITY_RE.test(low)) return 'emergency_city';
   if (REGION_RES.some((re) => re.test(low))) return 'emergency_region';
@@ -275,6 +286,9 @@ const SELFTEST_CASES = [
   ['Алгоритм дій. Можливі блекаути, екстрені відключення та аварійні ситуації.', null],
   ['Увага! Екстрені відключення!', 'emergency_region'],
   ['Протягом 1-2 годин подачу відновлять.', null],
+  ['Планові роботи у м. ЖОВТІ ВОДИ на 16 листопада за адресами: вул. М. Грушевського, 80', 'address'],
+  ['Планові роботи у м. ДНІПРО на 16 листопада за адресами: вул. Грушевського, 80', null],
+  ['вул. Михайла Грушевського 805', null],
   ['черга 2.1 і 3.2', null],
   ['Планові роботи у м. ЖОВТІ ВОДИ на 16 листопада', null],
 ];
@@ -290,9 +304,10 @@ function buildHeader(postText, kind) {
   const headline = postText.slice(0, HEADLINE_CHARS).toLowerCase();
   const cancelled = CANCEL_STEMS.some((stem) => headline.includes(stem));
 
-  if (kind === 'queue') {
+  if (kind === 'queue' || kind === 'address') {
     let header = HEADER_SCHEDULE;
-    if (cancelled) header = HEADER_SCHEDULE_CANCELLED;
+    if (kind === 'address') header = HEADER_ADDRESS;
+    else if (cancelled) header = HEADER_SCHEDULE_CANCELLED;
     else if (CHANGES_RE.test(headline)) header = HEADER_CHANGES;
 
     const m = DATE_RE.exec(postText.slice(0, HEADLINE_CHARS)) || DATE_RE.exec(postText);

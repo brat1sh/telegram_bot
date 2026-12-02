@@ -19,6 +19,7 @@
 const SOURCES = [
   { channel: 'cek_info', rules: 'full' },      // очередь + адрес + экстренные
   { channel: 'zhv_rada', rules: 'address' },   // только свой адрес
+  { channel: 'evkdpua', rules: 'address' },    // только свой адрес (водоканал)
 ];
 
 const ICON = '⚡️';
@@ -30,6 +31,7 @@ const HEADER_EMERGENCY = 'Екстрені відключення';
 const HEADER_EMERGENCY_CANCELLED = 'Скасування екстрених відключень';
 const ADDRESS_TEXT = 'Михайла Грушевського 80';
 const HEADER_ADDRESS = 'Ваша адреса — ' + ADDRESS_TEXT;
+const HEADER_STREET = 'Ваша вулиця — Михайла Грушевського';
 
 // --- Очередь -------------------------------------------------------------
 // «1.2» / «1,2», но не «1.25»; дефисные варианты — только рядом со словом «черга».
@@ -68,6 +70,10 @@ const ANY_CITY_RE = /(?:м\.|міст[оаі]|город[ае]?)\s*[А-ЯІЇЄ�
 // перечисления — до «;» или конца строки.
 const ADDRESS_STREET_RE = /грушев\p{L}*[^\n;]{0,80}/gu;
 const ADDRESS_HOUSE = 80;
+
+// Где заканчивается перечисление домов по нашей улице: другая улица,
+// «сьогодні/завтра», слово про приостановку.
+const ADDRESS_SEGMENT_STOP_RE = /сьогодні|завтра|тимчасово|вул\.|вулиц|пров\.|просп\.|бульв|blvd/u;
 
 // --- Прочее --------------------------------------------------------------
 const MONTHS = ['січня', 'лютого', 'березня', 'квітня', 'травня', 'червня',
@@ -186,7 +192,7 @@ export class Checker {
     for (const pos of fresh) {
       const text = extractText(html, pos.start, pos.end);
       const kind = source.rules === 'address'
-        ? (isOwnAddress(text) ? 'address' : null)
+        ? addressStatus(text)
         : findMatch(text);
       if (!kind) continue;
 
@@ -306,21 +312,34 @@ function unescapeHtml(s) {
     .replace(/&amp;/g, '&');
 }
 
-function isOwnAddress(text) {
+function addressStatus(text) {
   const low = text.toLowerCase();
-  ADDRESS_STREET_RE.lastIndex = 0;
+  const re = /грушев\p{L}*[^\n;]{0,80}/gu;
   let m;
-  while ((m = ADDRESS_STREET_RE.exec(low)) !== null) {
-    const numbers = m[0].match(/\d+(?:\s*[-–]\s*\d+)?/g) || [];
+  let streetOnly = false;
+
+  while ((m = re.exec(low)) !== null) {
+    let segment = m[0];
+    const cut = segment.search(ADDRESS_SEGMENT_STOP_RE);
+    if (cut > 0) segment = segment.slice(0, cut);
+
+    const numbers = segment.match(/\d{1,4}(?:\s*[-–]\s*\d{1,4})?/g) || [];
+    if (!numbers.length) {
+      // Улица без номеров — считаем, что объявление про всю улицу.
+      streetOnly = true;
+      continue;
+    }
+
     for (const token of numbers) {
       const parts = token.split(/[-–]/).map((p) => Number(p.trim()));
-      if (parts.length === 1 && parts[0] === ADDRESS_HOUSE) return true;
+      if (parts.length === 1 && parts[0] === ADDRESS_HOUSE) return 'address';
       if (parts.length === 2 && parts[0] <= ADDRESS_HOUSE && ADDRESS_HOUSE <= parts[1]) {
-        return true;
+        return 'address';
       }
     }
   }
-  return false;
+
+  return streetOnly ? 'street' : null;
 }
 
 function findMatch(text) {
@@ -329,9 +348,8 @@ function findMatch(text) {
   if (QUEUE_RES.some((re) => re.test(low))) return 'queue';
 
   // Адрес: свой город (или город не указан вообще), иначе чужая улица.
-  if (isOwnAddress(text) && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) {
-    return 'address';
-  }
+  const addr = addressStatus(text);
+  if (addr && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) return addr;
 
   if (!isEmergencyAnnouncement(low)) return null;
   if (CITY_RE.test(low)) return 'emergency_city';
@@ -350,9 +368,10 @@ function buildHeader(postText, kind) {
   const headline = postText.slice(0, HEADLINE_CHARS).toLowerCase();
   const cancelled = CANCEL_STEMS.some((stem) => headline.includes(stem));
 
-  if (kind === 'queue' || kind === 'address') {
+  if (kind === 'queue' || kind === 'address' || kind === 'street') {
     let header = HEADER_SCHEDULE;
     if (kind === 'address') header = HEADER_ADDRESS;
+    else if (kind === 'street') header = HEADER_STREET;
     else if (cancelled) header = HEADER_SCHEDULE_CANCELLED;
     else if (CHANGES_RE.test(headline)) header = HEADER_CHANGES;
 
@@ -406,6 +425,10 @@ const SELFTEST_CASES = [
   ['Відключені будинки: Авангардна, 123-131; Михайла Грушевського, 24-80; Ярослава Мудрого, 1-15', 'address'],
   ['Відключені будинки: Михайла Грушевського, 2-8; Стовби, 2-6', null],
   ['Відключені будинки: Михайла Грушевського, 8, 80, 82', 'address'],
+  ['Аварія по вул. Михайла Грушевського, 80, сьогодні, 2 грудня, тимчасово призупинено водопостачання', 'address'],
+  ['Аварія по вул. Михайла Грушевського, сьогодні, 2 грудня, тимчасово призупинено водопостачання', 'street'],
+  ['Аварія по вул. Михайла Грушевського, 12, та вул. Соборна, 80, сьогодні тимчасово', null],
+  ['Аварія по вул. Паркова, 11, сьогодні тимчасово призупинено водопостачання', null],
   ['черга 2.1 і 3.2', null],
 ];
 

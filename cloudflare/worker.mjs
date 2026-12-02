@@ -85,6 +85,11 @@ const CHANGES_RE = /змін(?:и|ах|ами|ам)/u;
 const MAX_LEN = 4000;
 const LOG_LIMIT = 20;
 
+// Защита от повторов: если такой же текст уже уходил за последние 48 часов
+// (например, канал репостнул запись другого канала), второй раз не шлём.
+const SIGNATURE_WINDOW_HOURS = 48;
+const RECENT_LIMIT = 60;
+
 const PAGE_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -126,7 +131,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      return Response.json({ ok: true, results: selftest() });
+      const { filters, signatures } = selftest();
+      return Response.json({ ok: true, results: filters, signatures });
     }
 
     if (mode === 'peek') {
@@ -150,8 +156,24 @@ export class Checker {
     return Response.json({ ok: true, results });
   }
 
-  async getLastSeen(channel) {
-    const key = stateKey(channel);
+  async isDuplicate(signature) {
+    const recent = (await this.storage.get('recent_hashes')) || [];
+    const now = Date.now();
+    const windowMs = SIGNATURE_WINDOW_HOURS * 3600 * 1000;
+    return recent.some((r) => r.h === signature && now - Date.parse(r.at) < windowMs);
+  }
+
+  async rememberSignature(signature, channel, id) {
+    const recent = (await this.storage.get('recent_hashes')) || [];
+    recent.push({ h: signature, channel, id, at: new Date().toISOString() });
+    const cutoff = Date.now() - SIGNATURE_WINDOW_HOURS * 3600 * 1000;
+    const fresh = recent
+      .filter((r) => Date.parse(r.at) >= cutoff)
+      .slice(-RECENT_LIMIT);
+    await this.storage.put('recent_hashes', fresh);
+  }
+
+  async getLastSeen(channel) {    const key = stateKey(channel);
     let value = await this.storage.get(key);
     if (value === undefined && channel === SOURCES[0].channel) {
       // Совместимость с прежним состоянием, когда канал был один.
@@ -188,6 +210,7 @@ export class Checker {
 
     const sent = [];
     const failed = [];
+    const skipped = [];
 
     for (const pos of fresh) {
       const text = extractText(html, pos.start, pos.end);
@@ -195,6 +218,13 @@ export class Checker {
         ? addressStatus(text)
         : findMatch(text);
       if (!kind) continue;
+
+      const signature = signatureOf(text);
+      const duplicate = await this.isDuplicate(signature);
+      if (duplicate) {
+        skipped.push({ channel: source.channel, id: pos.id, reason: 'повтор' });
+        continue;
+      }
 
       const header = buildHeader(text, kind);
       const message = buildMessage({ id: pos.id, text }, header, source.channel);
@@ -210,6 +240,7 @@ export class Checker {
         continue;
       }
 
+      await this.rememberSignature(signature, source.channel, pos.id);
       sent.push({ channel: source.channel, id: pos.id, header });
       const log = (await this.storage.get('sent_log')) || [];
       log.push({ channel: source.channel, id: pos.id, at: new Date().toISOString(), header });
@@ -224,7 +255,7 @@ export class Checker {
 
     return {
       channel: source.channel, ok: true, newest, last_seen: stored,
-      new_posts: fresh.length, sent, failed,
+      new_posts: fresh.length, sent, failed, skipped,
     };
   }
 }
@@ -310,6 +341,32 @@ function unescapeHtml(s) {
     .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
     .replace(/&amp;/g, '&');
+}
+
+// --- Подпись содержимого (защита от репостов) ---------------------------
+// Служебные строки вроде «Джерело: …» и призывы подписаться отбрасываем,
+// пунктуацию и ссылки убираем — остаётся текст, по которому и сравниваем.
+const NOISE_LINE_RE = /^(джерело|источник|підписуйтесь|подписывайтесь|посилання|ссылка|t\.me|@)/i;
+
+function normalizeForSignature(text) {
+  return text
+    .split('\n')
+    .filter((line) => !NOISE_LINE_RE.test(line.trim()))
+    .join('\n')
+    .toLowerCase()
+    .replace(/https?:\/\/\S+/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function signatureOf(text) {
+  const normalized = normalizeForSignature(text);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16) + ':' + normalized.length;
 }
 
 function addressStatus(text) {
@@ -433,8 +490,33 @@ const SELFTEST_CASES = [
 ];
 
 function selftest() {
-  return SELFTEST_CASES.map(([text, expected]) => {
+  const filters = SELFTEST_CASES.map(([text, expected]) => {
     const got = findMatch(text);
     return { text: text.split('\n')[0].slice(0, 60), expected, got, ok: got === expected };
   });
+
+  const signatures = SELFTEST_SIGNATURE_CASES.map(([a, b, same]) => {
+    const equal = signatureOf(a) === signatureOf(b);
+    return {
+      text: a.split('\n')[0].slice(0, 55),
+      expected: same ? 'повтор' : 'разные',
+      ok: equal === same,
+    };
+  });
+
+  return { filters, signatures };
 }
+
+// Пары текстов: второй — репост первого (или нет).
+const SELFTEST_SIGNATURE_CASES = [
+  ['Аварія по вул. Паркова, 11. Тимчасово призупинено водопостачання.',
+   'Аварія по вул. Паркова, 11. Тимчасово призупинено водопостачання.\nДжерело: КП ЖТМ', true],
+  ['АВАРІЯ по вул. Паркова, 11! Тимчасово призупинено водопостачання',
+   'Аварія по вул. Паркова, 11. Тимчасово призупинено водопостачання.', true],
+  ['Аварія по вул. Паркова, 11.\nПідписуйтесь на канал @zhv_rada',
+   'Аварія по вул. Паркова, 11.', true],
+  ['Аварія по вул. Паркова, 11, 2 грудня. Тимчасово призупинено водопостачання.',
+   'Аварія по вул. Паркова, 11, 3 грудня. Тимчасово призупинено водопостачання.', false],
+  ['Аварія по вул. Паркова, 11. Тимчасово призупинено водопостачання.',
+   'Аварія по вул. Незалежна, 11. Тимчасово призупинено водопостачання.', false],
+];

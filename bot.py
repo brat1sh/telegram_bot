@@ -96,6 +96,7 @@ ANY_CITY_PATTERN = re.compile(
 #   «Екстрені відключення — Жовті Води».
 QUEUE_NAME = "1.2"
 HEADER_ICON = "⚡️"
+CALENDAR = "📅"
 HEADER_SCHEDULE = "Графік"
 HEADER_CHANGES = f"Зміни в черзі {QUEUE_NAME}"
 HEADER_SCHEDULE_CANCELLED = "Скасування графіка"
@@ -383,7 +384,11 @@ def build_header(post: Post, match: Match) -> str:
             header = HEADER_SCHEDULE
 
         date = extract_date(post.text)
-        return f"{HEADER_ICON} {header} на {date}" if date else f"{HEADER_ICON} {header}"
+        return (
+            f"{HEADER_ICON} {header} на {date} {CALENDAR}"
+            if date
+            else f"{HEADER_ICON} {header}"
+        )
 
     header = HEADER_EMERGENCY_CANCELLED if cancelled else HEADER_EMERGENCY
 

@@ -23,6 +23,7 @@ const SOURCES = [
 ];
 
 const ICON = '⚡️';
+const CALENDAR = '📅';
 const QUEUE_NAME = '1.2';
 const HEADER_SCHEDULE = 'Графік';
 const HEADER_CHANGES = 'Зміни в черзі ' + QUEUE_NAME;
@@ -131,8 +132,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      const { filters, signatures } = selftest();
-      return Response.json({ ok: true, results: filters, signatures });
+      const { filters, signatures, headers } = selftest();
+      return Response.json({ ok: true, results: filters, signatures, headers });
     }
 
     if (mode === 'peek') {
@@ -433,7 +434,8 @@ function buildHeader(postText, kind) {
     else if (CHANGES_RE.test(headline)) header = HEADER_CHANGES;
 
     const m = DATE_RE.exec(postText.slice(0, HEADLINE_CHARS)) || DATE_RE.exec(postText);
-    return m ? `${ICON} ${header} на ${m[1]} ${m[2].toUpperCase()}` : `${ICON} ${header}`;
+    const date = m ? ` на ${m[1]} ${m[2].toUpperCase()} ${CALENDAR}` : '';
+    return `${ICON} ${header}${date}`;
   }
 
   const base = cancelled ? HEADER_EMERGENCY_CANCELLED : HEADER_EMERGENCY;
@@ -504,8 +506,25 @@ function selftest() {
     };
   });
 
-  return { filters, signatures };
+  const headers = SELFTEST_HEADER_CASES.map(([text, kind, expected]) => {
+    const got = buildHeader(text, kind);
+    return { text: kind, expected, got, ok: got === expected };
+  });
+
+  return { filters, signatures, headers };
 }
+
+// Проверка шапок: календарь ставится после даты и только в шапке.
+const SELFTEST_HEADER_CASES = [
+  ['📢 Шановні споживачі! 17 ЛИСТОПАДА діятимуть наступні черги: 1.2', 'queue',
+    '⚡️ Графік на 17 ЛИСТОПАДА 📅'],
+  ['Повідомляємо про зміни у ГПВ 18 ЛИСТОПАДА за розпорядженням …', 'queue',
+    '⚡️ Зміни в черзі 1.2 на 18 ЛИСТОПАДА 📅'],
+  ['Аварія по вул. Михайла Грушевського, 80, сьогодні, 2 грудня, тимчасово', 'address',
+    '⚡️ Ваша адреса — Михайла Грушевського 80 на 2 ГРУДНЯ 📅'],
+  ['Шановні споживачі! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_region',
+    '⚡️ Екстрені відключення — вся область'],
+];
 
 // Пары текстов: второй — репост первого (или нет).
 const SELFTEST_SIGNATURE_CASES = [

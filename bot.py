@@ -163,7 +163,7 @@ class Post:
 class Match:
     """Почему пост признан важным.
 
-    kind: "queue" | "emergency_city" | "emergency_region".
+    kind: "queue" | "address" | "emergency_city" | "emergency_region".
     """
 
     kind: str

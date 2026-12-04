@@ -100,6 +100,12 @@ const MAX_SEND_ATTEMPTS = 5;           // после стольких неуда
 const FAILURE_TTL_HOURS = 24;          // сколько помним счётчики неудач
 const HEARTBEAT_MINUTES = 5;           // как часто обновляем метку живости
 
+// Отслеживание правок: помним подпись отправленного текста и сравниваем
+// её при следующих запусках. Веб-версия канала не отдаёт признак правки,
+// поэтому единственный надёжный способ — сравнение содержимого.
+const EDITS_TTL_HOURS = 48;
+const SENT_POSTS_LIMIT = 40;
+
 const PAGE_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -130,6 +136,7 @@ export class Checker {
       const log = (await this.storage.get('sent_log')) || [];
       const lastRun = Number((await this.storage.get('last_run_at_ms')) || 0);
       const failures = (await this.storage.get('failures')) || {};
+      const tracked = (await this.storage.get('sent_posts')) || [];
       return Response.json({
         ok: true,
         sources,
@@ -137,6 +144,7 @@ export class Checker {
         last_run_at: lastRun ? new Date(lastRun).toISOString() : null,
         last_run_age_seconds: lastRun ? Math.round((Date.now() - lastRun) / 1000) : null,
         pending_failures: Object.keys(failures).length,
+        tracked_posts: tracked.length,
       });
     }
 
@@ -161,8 +169,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      const { filters, signatures, headers } = selftest();
-      return Response.json({ ok: true, results: filters, signatures, headers });
+      const { filters, signatures, headers, edits } = selftest();
+      return Response.json({ ok: true, results: filters, signatures, headers, edits });
     }
 
     if (mode === 'peek') {
@@ -212,6 +220,83 @@ export class Checker {
     await this.storage.put('recent_hashes', fresh);
   }
 
+  async rememberSentPost(channel, id, signature) {
+    const all = (await this.storage.get('sent_posts')) || [];
+    const other = all.filter((e) => !(e.channel === channel && e.id === id));
+    other.push({ channel, id, sig: signature, at: new Date().toISOString() });
+    const cutoff = Date.now() - EDITS_TTL_HOURS * 3600 * 1000;
+    const fresh = other
+      .filter((e) => Date.parse(e.at) >= cutoff)
+      .slice(-SENT_POSTS_LIMIT);
+    await this.storage.put('sent_posts', fresh);
+  }
+
+  async checkEdits(source, html, positions, mode) {
+    const all = (await this.storage.get('sent_posts')) || [];
+    const now = Date.now();
+    const ttl = EDITS_TTL_HOURS * 3600 * 1000;
+    const relevant = all.filter(
+      (e) => e.channel === source.channel && now - Date.parse(e.at) < ttl
+    );
+    if (!relevant.length) return [];
+
+    const byId = new Map(positions.map((p) => [p.id, p]));
+    const updates = [];
+    let dirty = false;
+
+    for (const entry of relevant) {
+      const pos = byId.get(entry.id);
+      if (!pos) continue; // пост уже ушёл из ленты — правку не увидим
+
+      const text = extractText(html, pos.start, pos.end);
+      const signature = signatureOf(text);
+      if (signature === entry.sig) continue;
+
+      entry.sig = signature;
+      dirty = true;
+
+      const kind = source.rules === 'address' ? addressStatus(text) : findMatch(text);
+      if (!kind) continue; // после правки пост больше не подходит под правила
+
+      const header = buildUpdateHeader(buildHeader(text, kind));
+      const message = buildMessage({ id: pos.id, text }, header, source.channel);
+
+      if (mode === 'dry') {
+        updates.push({ channel: source.channel, id: pos.id, header });
+        continue;
+      }
+
+      const res = await sendTelegram(this.env, message);
+      if (!res.ok) {
+        await this.bumpFailure(source.channel, pos.id);
+        continue;
+      }
+
+      await this.clearFailure(source.channel, pos.id);
+      updates.push({ channel: source.channel, id: pos.id, header });
+
+      const log = (await this.storage.get('sent_log')) || [];
+      log.push({
+        channel: source.channel,
+        id: pos.id,
+        at: new Date().toISOString(),
+        header,
+        edited: true,
+      });
+      await this.storage.put('sent_log', log.slice(-LOG_LIMIT));
+    }
+
+    if (dirty && mode !== 'dry') {
+      const cutoff = Date.now() - ttl;
+      const fresh = all
+        .filter((e) => Date.parse(e.at) >= cutoff)
+        .slice(-SENT_POSTS_LIMIT);
+      await this.storage.put('sent_posts', fresh);
+    }
+
+    return updates;
+  }
+
   async touchHeartbeat() {
     const now = Date.now();
     const last = Number((await this.storage.get('last_run_at_ms')) || 0);
@@ -248,7 +333,8 @@ export class Checker {
     }
   }
 
-  async getLastSeen(channel) {    const key = stateKey(channel);
+  async getLastSeen(channel) {
+    const key = stateKey(channel);
     let value = await this.storage.get(key);
     if (value === undefined && channel === SOURCES[0].channel) {
       // Совместимость с прежним состоянием, когда канал был один.
@@ -281,9 +367,6 @@ export class Checker {
     }
 
     const fresh = positions.filter((p) => p.id > stored);
-    if (!fresh.length) {
-      return { channel: source.channel, ok: true, newest, last_seen: stored, new_posts: 0 };
-    }
 
     const sent = [];
     const failed = [];
@@ -332,6 +415,7 @@ export class Checker {
       await this.clearFailure(source.channel, pos.id);
 
       await this.rememberSignature(signature, source.channel, pos.id);
+      await this.rememberSentPost(source.channel, pos.id, signature);
       sent.push({ channel: source.channel, id: pos.id, header });
       const log = (await this.storage.get('sent_log')) || [];
       log.push({ channel: source.channel, id: pos.id, at: new Date().toISOString(), header });
@@ -344,9 +428,13 @@ export class Checker {
       if (target > stored) await this.storage.put(stateKey(source.channel), target);
     }
 
+    // Правки уже отправленных постов проверяем после новых: состояние
+    // последнего поста они не меняют.
+    const updated = await this.checkEdits(source, html, positions, mode);
+
     return {
       channel: source.channel, ok: true, newest, last_seen: stored,
-      new_posts: fresh.length, sent, failed, skipped,
+      new_posts: fresh.length, sent, failed, skipped, updated,
     };
   }
 }
@@ -470,11 +558,11 @@ function signatureOf(text) {
 
 function addressStatus(text) {
   const low = text.toLowerCase();
-  const re = /грушев\p{L}*[^\n;]{0,80}/gu;
+  ADDRESS_STREET_RE.lastIndex = 0;
   let m;
   let streetOnly = false;
 
-  while ((m = re.exec(low)) !== null) {
+  while ((m = ADDRESS_STREET_RE.exec(low)) !== null) {
     let segment = m[0];
     const cut = segment.search(ADDRESS_SEGMENT_STOP_RE);
     if (cut > 0) segment = segment.slice(0, cut);
@@ -539,6 +627,10 @@ function buildHeader(postText, kind) {
   const base = cancelled ? HEADER_EMERGENCY_CANCELLED : HEADER_EMERGENCY;
   const scope = kind === 'emergency_city' ? CITY_NAME : 'вся область';
   return `${ICON} ${base} — ${scope}`;
+}
+
+function buildUpdateHeader(header) {
+  return header + ' (оновлено)';
 }
 
 function buildMessage(post, header, channel) {
@@ -634,8 +726,19 @@ function selftest() {
     return { text: kind, expected, got, ok: got === expected };
   });
 
-  return { filters, signatures, headers };
+  const edits = SELFTEST_EDIT_CASES.map(([base, expected]) => {
+    const got = buildUpdateHeader(base);
+    return { text: base.slice(0, 40), expected, got, ok: got === expected };
+  });
+
+  return { filters, signatures, headers, edits };
 }
+
+// Шапка обновления при правке поста.
+const SELFTEST_EDIT_CASES = [
+  ['⚡️ Графік на 04 ГРУДНЯ 📅', '⚡️ Графік на 04 ГРУДНЯ 📅 (оновлено)'],
+  ['⚡️ Ваша адреса — Михайла Грушевського 80', '⚡️ Ваша адреса — Михайла Грушевського 80 (оновлено)'],
+];
 
 // Проверка шапок: календарь ставится после даты и только в шапке.
 const SELFTEST_HEADER_CASES = [

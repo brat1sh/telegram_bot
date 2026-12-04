@@ -9,7 +9,9 @@
  * last_seen для каждого канала. Проверки выполняются последовательно.
  *
  * Режимы (GET ?mode=...):
- *   status   — состояние по каналам и журнал отправок
+ *   status   — состояние по каналам, журнал отправок, возраст heartbeat
+ *   ping     — лёгкая проверка живости для внешнего монитора
+ *   probe    — проверка обработки ошибок Telegram (в несуществующий чат)
  *   dry      — показать, что было бы отправлено, без отправки и записи
  *   selftest — проверки фильтров на типовых формулировках
  *   peek     — текст конкретного поста: ?mode=peek&channel=cek_info&id=4448
@@ -91,6 +93,13 @@ const LOG_LIMIT = 20;
 const SIGNATURE_WINDOW_HOURS = 48;
 const RECENT_LIMIT = 60;
 
+// --- Надёжность ----------------------------------------------------------
+const FETCH_TIMEOUT_MS = 10000;        // загрузка страницы канала
+const TELEGRAM_TIMEOUT_MS = 10000;     // запрос к Telegram API
+const MAX_SEND_ATTEMPTS = 5;           // после стольких неудач пост пропускаем
+const FAILURE_TTL_HOURS = 24;          // сколько помним счётчики неудач
+const HEARTBEAT_MINUTES = 5;           // как часто обновляем метку живости
+
 const PAGE_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
     '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -119,7 +128,27 @@ export class Checker {
         };
       }
       const log = (await this.storage.get('sent_log')) || [];
-      return Response.json({ ok: true, sources, sent_log: log });
+      const lastRun = Number((await this.storage.get('last_run_at_ms')) || 0);
+      const failures = (await this.storage.get('failures')) || {};
+      return Response.json({
+        ok: true,
+        sources,
+        sent_log: log,
+        last_run_at: lastRun ? new Date(lastRun).toISOString() : null,
+        last_run_age_seconds: lastRun ? Math.round((Date.now() - lastRun) / 1000) : null,
+        pending_failures: Object.keys(failures).length,
+      });
+    }
+
+    // Лёгкая проверка для внешнего монитора: ничего не читает и не пишет.
+    if (mode === 'ping') {
+      return Response.json({ ok: true, ts: new Date().toISOString() });
+    }
+
+    // Проверка обработки ошибок Telegram: отправка на заведомо неверный chat_id.
+    if (mode === 'probe') {
+      const result = await sendTelegram(this.env, '⚡️ Проверка', '0');
+      return Response.json({ ok: true, probe: result });
     }
 
     if (mode === 'reset') {
@@ -152,7 +181,16 @@ export class Checker {
     const results = [];
     for (const source of SOURCES) {
       if (only && only !== source.channel) continue;
-      results.push(await this.checkSource(source, mode));
+      try {
+        results.push(await this.checkSource(source, mode));
+      } catch (e) {
+        // Сбой одного канала не должен отменять проверку остальных.
+        results.push({
+          channel: source.channel,
+          ok: false,
+          error: maskToken(String((e && e.message) || e), this.env.BOT_TOKEN),
+        });
+      }
     }
     return Response.json({ ok: true, results });
   }
@@ -174,6 +212,42 @@ export class Checker {
     await this.storage.put('recent_hashes', fresh);
   }
 
+  async touchHeartbeat() {
+    const now = Date.now();
+    const last = Number((await this.storage.get('last_run_at_ms')) || 0);
+    if (now - last >= HEARTBEAT_MINUTES * 60 * 1000) {
+      await this.storage.put('last_run_at_ms', now);
+    }
+  }
+
+  async bumpFailure(channel, id) {
+    const key = channel + ':' + id;
+    const all = (await this.storage.get('failures')) || {};
+    const now = Date.now();
+    const entry = all[key] || { n: 0, at: now };
+    entry.n += 1;
+    entry.at = now;
+    all[key] = entry;
+
+    // Старые счётчики не копим.
+    const ttl = FAILURE_TTL_HOURS * 3600 * 1000;
+    for (const k of Object.keys(all)) {
+      if (now - all[k].at > ttl) delete all[k];
+    }
+
+    await this.storage.put('failures', all);
+    return entry.n;
+  }
+
+  async clearFailure(channel, id) {
+    const key = channel + ':' + id;
+    const all = (await this.storage.get('failures')) || {};
+    if (key in all) {
+      delete all[key];
+      await this.storage.put('failures', all);
+    }
+  }
+
   async getLastSeen(channel) {    const key = stateKey(channel);
     let value = await this.storage.get(key);
     if (value === undefined && channel === SOURCES[0].channel) {
@@ -188,6 +262,8 @@ export class Checker {
   }
 
   async checkSource(source, mode) {
+    if (mode !== 'dry') await this.touchHeartbeat();
+
     const html = await fetchPage(source.channel);
     if (!html) return { channel: source.channel, ok: false, error: 'страница недоступна' };
 
@@ -236,10 +312,24 @@ export class Checker {
       }
 
       const ok = await sendTelegram(this.env, message);
-      if (!ok) {
-        failed.push(pos.id);
+      if (!ok.ok) {
+        const attempts = await this.bumpFailure(source.channel, pos.id);
+        if (attempts >= MAX_SEND_ATTEMPTS) {
+          // Пост стабильно не отправляется (например, чат недоступен):
+          // пропускаем его, чтобы не блокировать канал навсегда.
+          await this.clearFailure(source.channel, pos.id);
+          skipped.push({
+            channel: source.channel,
+            id: pos.id,
+            reason: `пропущен после ${attempts} попыток: ${ok.description}`,
+          });
+        } else {
+          failed.push(pos.id);
+        }
         continue;
       }
+
+      await this.clearFailure(source.channel, pos.id);
 
       await this.rememberSignature(signature, source.channel, pos.id);
       sent.push({ channel: source.channel, id: pos.id, header });
@@ -282,9 +372,17 @@ async function run(env, search) {
 }
 
 async function fetchPage(channel) {
-  const res = await fetch('https://t.me/s/' + channel, { headers: PAGE_HEADERS });
-  if (!res.ok) return null;
-  return res.text();
+  try {
+    const res = await fetch('https://t.me/s/' + channel, {
+      headers: PAGE_HEADERS,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    return await res.text();
+  } catch (e) {
+    console.log('fetch_error', channel, maskToken(String(e), ''));
+    return null;
+  }
 }
 
 function findPositions(html, channel) {
@@ -454,17 +552,42 @@ function buildMessage(post, header, channel) {
   return `${head}${post.text.slice(0, Math.max(keep, 0)).trim()}\n…${tail}`;
 }
 
-async function sendTelegram(env, text) {
-  const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: env.CHAT_ID, text, disable_web_page_preview: true }),
-  });
-  if (res.ok) return true;
+async function sendTelegram(env, text, chatId) {
+  const target = chatId || env.CHAT_ID;
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: target, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(TELEGRAM_TIMEOUT_MS),
+    });
 
-  const body = await res.text();
-  console.log('telegram_error', res.status, body.slice(0, 300));
-  return false;
+    if (res.ok) return { ok: true };
+
+    let description = '';
+    try {
+      const body = JSON.parse(await res.text());
+      description = body && body.description ? body.description : '';
+    } catch (e) {
+      description = '';
+    }
+    return {
+      ok: false,
+      status: res.status,
+      description: maskToken(description.slice(0, 200) || 'без описания', env.BOT_TOKEN),
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      status: 0,
+      description: maskToken(String((e && e.message) || e).slice(0, 200), env.BOT_TOKEN),
+    };
+  }
+}
+
+function maskToken(text, token) {
+  if (!token) return text;
+  return String(text).split(token).join('<BOT_TOKEN>');
 }
 
 // Проверка фильтров (?mode=selftest).

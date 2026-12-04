@@ -49,20 +49,16 @@ QUEUE_PATTERNS = (
 # Но ловим только объявления, а не любые упоминания: рядом с фразой должно
 # стоять действие («застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ»), либо фраза
 # открывает пост. Иначе пост-инструкция про «екстрені відключення» тоже уйдёт.
-EMERGENCY_ACTION_RES = (
-    re.compile(
-        r"(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|"
-        r"діють|тривають|почина|припин)\w*[^.!?\n]{0,50}"
-        r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)"
-    ),
-    re.compile(
-        r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)\w*[^.!?\n]{0,50}"
-        r"(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|"
-        r"діють|тривають|почина|припин)"
-    ),
+EMERGENCY_NOUN_RE = re.compile(
+    r"(екстрен|аварійн|экстрен|аварийн)\w*(?:\s+\w+){0,3}\s+"
+    r"(відключен|обмежен|вимкнен)"
 )
-EMERGENCY_PHRASE_RE = re.compile(r"(екстрен|аварійн)\w*\s+(відключен|обмежен|вимкнен)")
+EMERGENCY_ACTION_RE = re.compile(
+    r"(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|"
+    r"діють|тривають|почина|припин)\w*"
+)
 EMERGENCY_HEADLINE_CHARS = 15
+EMERGENCY_ACTION_WINDOW = 60
 
 CITY_NAME = "Жовті Води"
 CITY_PATTERNS = (
@@ -353,11 +349,24 @@ def is_own_address(haystack: str) -> bool:
 
 
 def is_emergency_announcement(haystack: str) -> bool:
-    """Отличает объявление об экстренном отключении от простого упоминания."""
-    if any(pattern.search(haystack) for pattern in EMERGENCY_ACTION_RES):
-        return True
-    match = EMERGENCY_PHRASE_RE.search(haystack)
-    return bool(match) and match.start() < EMERGENCY_HEADLINE_CHARS
+    """Отличает объявление об экстренном отключении от простого упоминания.
+
+    Между прилагательным и словом «відключення» допускаются определения:
+    «ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ».
+    """
+    for match in EMERGENCY_NOUN_RE.finditer(haystack):
+        if match.start() < EMERGENCY_HEADLINE_CHARS:
+            return True
+
+        before = haystack[max(0, match.start() - EMERGENCY_ACTION_WINDOW):match.start()]
+        if EMERGENCY_ACTION_RE.search(before):
+            return True
+
+        after = haystack[match.end():match.end() + EMERGENCY_ACTION_WINDOW]
+        if EMERGENCY_ACTION_RE.search(after):
+            return True
+
+    return False
 
 
 def extract_date(text: str) -> str | None:

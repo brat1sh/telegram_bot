@@ -47,13 +47,13 @@ const QUEUE_RES = [
 ];
 
 // --- Экстренные отключения ----------------------------------------------
-// Только объявления, а не упоминания в инструкциях.
-const EMERGENCY_ACTION_RES = [
-  /(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)\p{L}*[^.!?\n]{0,50}(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)/u,
-  /(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)\p{L}*[^.!?\n]{0,50}(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)/u,
-];
-const EMERGENCY_PHRASE_RE = /(екстрен|аварійн)\p{L}*\s+(відключен|обмежен|вимкнен)/u;
+// Только объявления, а не упоминания в инструкциях. Между прилагательным и
+// словом «відключення» допускаем до трёх слов: «ЕКСТРЕНІ АВАРІЙНІ
+// ВІДКЛЮЧЕННЯ», «екстрені графікові відключення».
+const EMERGENCY_NOUN_RE = /(екстрен|аварійн|экстрен|аварийн)\p{L}*(?:\s+\p{L}+){0,3}\s+(відключен|обмежен|вимкнен)/gu;
+const EMERGENCY_ACTION_RE = /(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)\p{L}*/u;
 const EMERGENCY_HEADLINE_CHARS = 15;
+const EMERGENCY_ACTION_WINDOW = 60;
 
 // --- Город ---------------------------------------------------------------
 const CITY_NAME = 'Жовті Води';
@@ -603,9 +603,22 @@ function findMatch(text) {
 }
 
 function isEmergencyAnnouncement(low) {
-  if (EMERGENCY_ACTION_RES.some((re) => re.test(low))) return true;
-  const idx = low.search(EMERGENCY_PHRASE_RE);
-  return idx !== -1 && idx < EMERGENCY_HEADLINE_CHARS;
+  EMERGENCY_NOUN_RE.lastIndex = 0;
+  let phrase;
+  while ((phrase = EMERGENCY_NOUN_RE.exec(low)) !== null) {
+    if (phrase.index < EMERGENCY_HEADLINE_CHARS) return true;
+
+    const before = low.slice(
+      Math.max(0, phrase.index - EMERGENCY_ACTION_WINDOW),
+      phrase.index
+    );
+    if (EMERGENCY_ACTION_RE.test(before)) return true;
+
+    const afterStart = phrase.index + phrase[0].length;
+    const after = low.slice(afterStart, afterStart + EMERGENCY_ACTION_WINDOW);
+    if (EMERGENCY_ACTION_RE.test(after)) return true;
+  }
+  return false;
 }
 
 function buildHeader(postText, kind) {
@@ -703,6 +716,8 @@ const SELFTEST_CASES = [
   ['Аварія по вул. Михайла Грушевського, сьогодні, 2 грудня, тимчасово призупинено водопостачання', 'street'],
   ['Аварія по вул. Михайла Грушевського, 12, та вул. Соборна, 80, сьогодні тимчасово', null],
   ['Аварія по вул. Паркова, 11, сьогодні тимчасово призупинено водопостачання', null],
+  ['📢 Шановні споживачі ‼️ Повідомляємо, що за командою диспетчерського центру НЕК "Укренерго" скасовуються ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ‼️', 'emergency_region'],
+  ['Шановні мешканці м. ЖОВТІ ВОДИ! Застосовуються ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ!', 'emergency_city'],
   ['черга 2.1 і 3.2', null],
 ];
 

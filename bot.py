@@ -60,6 +60,15 @@ EMERGENCY_ACTION_RE = re.compile(
 EMERGENCY_HEADLINE_CHARS = 15
 EMERGENCY_ACTION_WINDOW = 60
 
+# --- Режим ГПВ -----------------------------------------------------------
+# «застосовується / скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого
+# розпорядження» касается всех очередей сразу, поэтому шлём независимо
+# от номера очереди и адреса.
+GVP_PHRASE_RE = re.compile(r"графік\w*(?:\s+\w+){0,3}\s+погодинних\s+відключень")
+GVP_APPLY_RE = re.compile(r"(застос|введен|ввод|запровадж|відновл|поверта)")
+GVP_CANCEL_RE = re.compile(r"(скасуван|скасов|припин|призупин|не\s+ді[єю]|недійсн)")
+GVP_WINDOW = 60
+
 CITY_NAME = "Жовті Води"
 CITY_PATTERNS = (
     r"жовт\w*\s+вод\w*",   # ЖОВТІ ВОДИ, у Жовтих Водах, мешканцям Жовтих Вод...
@@ -98,6 +107,8 @@ HEADER_CHANGES = f"Зміни в черзі {QUEUE_NAME}"
 HEADER_SCHEDULE_CANCELLED = "Скасування графіка"
 HEADER_EMERGENCY = "Екстрені відключення"
 HEADER_EMERGENCY_CANCELLED = "Скасування екстрених відключень"
+HEADER_GVP_CANCELLED = "Скасування графіків погодинних відключень"
+HEADER_GVP_APPLIED = "Застосування графіків погодинних відключень"
 HEADER_ADDRESS = f"Ваша адреса — {ADDRESS_TEXT}"
 
 # Первые символы поста описывают суть объявления, дальше идёт сам график.
@@ -311,7 +322,7 @@ def find_match(text: str) -> Match | None:
         return Match(kind="address", reason=f"адрес {ADDRESS_TEXT}")
 
     if not is_emergency_announcement(haystack):
-        return None
+        return gvp_match(haystack)
 
     if any(re.search(pattern, haystack) for pattern in CITY_PATTERNS):
         return Match(
@@ -348,6 +359,25 @@ def is_own_address(haystack: str) -> bool:
     return False
 
 
+def gvp_match(haystack: str) -> Match | None:
+    """Режим ГПВ: «застосовується/скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ»."""
+    for phrase in GVP_PHRASE_RE.finditer(haystack):
+        before = haystack[max(0, phrase.start() - GVP_WINDOW):phrase.start()]
+        after = haystack[phrase.end():phrase.end() + GVP_WINDOW]
+        context = before + " " + after
+
+        if GVP_CANCEL_RE.search(context):
+            return Match(kind="gvp_cancelled", reason="скасування графіків ГПВ")
+        if GVP_APPLY_RE.search(context):
+            return Match(kind="gvp_applied", reason="застосування графіків ГПВ")
+
+    return None
+
+
+def gvp_header(kind: str) -> str:
+    return HEADER_GVP_CANCELLED if kind == "gvp_cancelled" else HEADER_GVP_APPLIED
+
+
 def is_emergency_announcement(haystack: str) -> bool:
     """Отличает объявление об экстренном отключении от простого упоминания.
 
@@ -381,6 +411,9 @@ def build_header(post: Post, match: Match) -> str:
     """Собирает короткую шапку сообщения: тип события + дата."""
     headline = post.text[:HEADLINE_CHARS].casefold()
     cancelled = any(stem in headline for stem in CANCELLED_STEMS)
+
+    if match.kind in ("gvp_cancelled", "gvp_applied"):
+        return f"{HEADER_ICON} {gvp_header(match.kind)}"
 
     if match.kind in ("queue", "address"):
         if match.kind == "address":

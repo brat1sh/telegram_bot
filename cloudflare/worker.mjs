@@ -32,6 +32,8 @@ const HEADER_CHANGES = 'Зміни в черзі ' + QUEUE_NAME;
 const HEADER_SCHEDULE_CANCELLED = 'Скасування графіка';
 const HEADER_EMERGENCY = 'Екстрені відключення';
 const HEADER_EMERGENCY_CANCELLED = 'Скасування екстрених відключень';
+const HEADER_GVP_CANCELLED = 'Скасування графіків погодинних відключень';
+const HEADER_GVP_APPLIED = 'Застосування графіків погодинних відключень';
 const ADDRESS_TEXT = 'Михайла Грушевського 80';
 const HEADER_ADDRESS = 'Ваша адреса — ' + ADDRESS_TEXT;
 const HEADER_STREET = 'Ваша вулиця — Михайла Грушевського';
@@ -54,6 +56,15 @@ const EMERGENCY_NOUN_RE = /(екстрен|аварійн|экстрен|ава�
 const EMERGENCY_ACTION_RE = /(застосов|введен|впровадж|запровадж|скасуван|скасов|скасован|діють|тривають|почина|припин)\p{L}*/u;
 const EMERGENCY_HEADLINE_CHARS = 15;
 const EMERGENCY_ACTION_WINDOW = 60;
+
+// --- Режим ГПВ -----------------------------------------------------------
+// Объявления «застосовується / скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ
+// до окремого розпорядження» касаются всех очередей сразу, поэтому их шлём
+// независимо от номера очереди и адреса.
+const GVP_PHRASE_RE = /графік\p{L}*(?:\s+\p{L}+){0,3}\s+погодинних\s+відключень/gu;
+const GVP_APPLY_RE = /(застос|введен|ввод|запровадж|відновл|поверта)/u;
+const GVP_CANCEL_RE = /(скасуван|скасов|припин|призупин|не\s+ді[єю]|недійсн)/u;
+const GVP_WINDOW = 60;
 
 // --- Город ---------------------------------------------------------------
 const CITY_NAME = 'Жовті Води';
@@ -595,10 +606,29 @@ function findMatch(text) {
   const addr = addressStatus(text);
   if (addr && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) return addr;
 
-  if (!isEmergencyAnnouncement(low)) return null;
+  if (!isEmergencyAnnouncement(low)) {
+    const gvp = gvpStatus(low);
+    return gvp || null;
+  }
   if (CITY_RE.test(low)) return 'emergency_city';
   if (REGION_RES.some((re) => re.test(low))) return 'emergency_region';
   if (!ANY_CITY_RE.test(text)) return 'emergency_region';
+  return null;
+}
+
+function gvpStatus(low) {
+  GVP_PHRASE_RE.lastIndex = 0;
+  let phrase;
+  while ((phrase = GVP_PHRASE_RE.exec(low)) !== null) {
+    const before = low.slice(Math.max(0, phrase.index - GVP_WINDOW), phrase.index);
+    const after = low.slice(
+      phrase.index + phrase[0].length,
+      phrase.index + phrase[0].length + GVP_WINDOW
+    );
+    const context = before + ' ' + after;
+    if (GVP_CANCEL_RE.test(context)) return 'gvp_cancelled';
+    if (GVP_APPLY_RE.test(context)) return 'gvp_applied';
+  }
   return null;
 }
 
@@ -624,6 +654,9 @@ function isEmergencyAnnouncement(low) {
 function buildHeader(postText, kind) {
   const headline = postText.slice(0, HEADLINE_CHARS).toLowerCase();
   const cancelled = CANCEL_STEMS.some((stem) => headline.includes(stem));
+
+  if (kind === 'gvp_cancelled') return `${ICON} ${HEADER_GVP_CANCELLED}`;
+  if (kind === 'gvp_applied') return `${ICON} ${HEADER_GVP_APPLIED}`;
 
   if (kind === 'queue' || kind === 'address' || kind === 'street') {
     let header = HEADER_SCHEDULE;
@@ -717,6 +750,9 @@ const SELFTEST_CASES = [
   ['Аварія по вул. Михайла Грушевського, 12, та вул. Соборна, 80, сьогодні тимчасово', null],
   ['Аварія по вул. Паркова, 11, сьогодні тимчасово призупинено водопостачання', null],
   ['📢 Шановні споживачі ‼️ Повідомляємо, що за командою диспетчерського центру НЕК "Укренерго" скасовуються ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ‼️', 'emergency_region'],
+  ['📢 Шановні споживачі‼️ Повідомляємо про скасування ГРАФІКА ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого розпорядження диспетчерського центру НЕК "Укренерго"‼️', 'gvp_cancelled'],
+  ['📢 Шановні споживачі‼️ Повідомляємо про застосування ГРАФІКА ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого розпорядження диспетчерського центру НЕК "Укренерго"‼️', 'gvp_applied'],
+  ['📢 Шановні споживачі‼️ Повідомляємо, що за розпорядженням диспетчерського центру НЕК "Укренерго", 05 ГРУДНЯ діятимуть наступні черги: 1.2', 'queue'],
   ['Шановні мешканці м. ЖОВТІ ВОДИ! Застосовуються ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ!', 'emergency_city'],
   ['черга 2.1 і 3.2', null],
 ];

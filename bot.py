@@ -438,9 +438,86 @@ def build_header(post: Post, match: Match) -> str:
     return f"{HEADER_ICON} {header} — {scope}"
 
 
-def build_message(post: Post, title: str = "") -> str:
-    """Формирует текст уведомления: заголовок (если задан), текст поста, ссылка."""
+TIME_LINE_RE = re.compile(r"^\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}$")
+NEXT_QUEUE_RE = re.compile(r"^(?:черга\s*)?\d[.,]\d\b")
+
+
+def normalize_queue_line(line: str) -> str:
+    return re.sub(r"^[^\w\d]+", "", line.casefold()).strip()
+
+
+def extract_queue_list(text: str, target: str = QUEUE_NAME) -> str | None:
+    """Ищет блок «Черга 1.2» со списком интервалов."""
+    target_re = re.compile(r"^(?:черга\s*)?" + target.replace(".", "[.,]") + r"\b")
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+
+    start = -1
+    for index, line in enumerate(lines):
+        if target_re.search(normalize_queue_line(line)):
+            start = index
+            break
+    if start == -1:
+        return None
+
+    times: list[str] = []
+    first = normalize_queue_line(lines[start])
+    inline = first.split(":", 1)[1].strip() if ":" in first else ""
+    for part in re.split(r"[,;]", inline):
+        part = part.strip()
+        if part and TIME_LINE_RE.match(part):
+            times.append(part)
+
+    for line in lines[start + 1:]:
+        norm = normalize_queue_line(line)
+        if NEXT_QUEUE_RE.match(norm):
+            break
+        if TIME_LINE_RE.match(norm):
+            times.append(norm)
+            continue
+        parts = [p.strip() for p in re.split(r"[,;]", norm) if p.strip()]
+        if parts and all(TIME_LINE_RE.match(part) for part in parts):
+            times.extend(parts)
+            continue
+        if times:
+            break
+
+    if not times:
+        return None
+    return "\n".join([f"🔹 Черга {target}"] + [f"🔴 {t}" for t in times])
+
+
+def extract_queue_prose(text: str, target: str = QUEUE_NAME) -> str | None:
+    """Формат «з 00:00 до 04:00 … черг 1.2 та 2.2» — время перед очередью."""
+    target_re = re.compile(r"(?:^|[^\d])" + target.replace(".", "[.,]") + r"(?!\d)")
+    time_re = re.compile(
+        r"(?:з\s*)?(\d{1,2}[:.]\d{2})\s*(?:до|[-–—])\s*(\d{1,2}[:.]\d{2})"
+    )
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n+", text) if s.strip()]
+
+    times: list[str] = []
+    for sentence in sentences:
+        if not target_re.search(sentence.casefold()):
+            continue
+        for match in time_re.finditer(sentence):
+            times.append(f"{match.group(1)}-{match.group(2)}")
+
+    if not times:
+        return None
+    return "\n".join([f"🔹 Черга {target}"] + [f"🔴 {t}" for t in times])
+
+
+def extract_queue_block(text: str, target: str = QUEUE_NAME) -> str | None:
+    return extract_queue_list(text, target) or extract_queue_prose(text, target)
+
+
+def build_message(post: Post, title: str = "", kind: str | None = None) -> str:
+    """Формирует текст уведомления: заголовок, текст поста (для графиков — только
+    своя очередь), ссылка."""
     body = post.text or ""
+    if kind == "queue":
+        block = extract_queue_block(body, QUEUE_NAME)
+        if block:
+            body = block
     message = "\n\n".join(part for part in (title, body, post.url) if part)
 
     if len(message) <= MAX_MESSAGE_LEN:
@@ -572,7 +649,7 @@ def main() -> int:
             continue
 
         header = build_header(post, match)
-        message = build_message(post, header)
+        message = build_message(post, header, match.kind)
 
         errors: list[str] = []
         for index, chat_id in enumerate(chat_ids, start=1):

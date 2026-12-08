@@ -180,8 +180,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      const { filters, signatures, headers, edits } = selftest();
-      return Response.json({ ok: true, results: filters, signatures, headers, edits });
+      const { filters, signatures, headers, edits, blocks } = selftest();
+      return Response.json({ ok: true, results: filters, signatures, headers, edits, blocks });
     }
 
     if (mode === 'peek') {
@@ -191,10 +191,16 @@ export class Checker {
       if (!html) return Response.json({ ok: false, error: 'страница недоступна' });
       const pos = findPositions(html, channel).find((p) => p.id === id);
       if (!pos) return Response.json({ ok: false, error: 'пост не найден' });
-      return Response.json({
-        ok: true, channel, id,
-        text: extractText(html, pos.start, pos.end),
-      });
+
+      const text = extractText(html, pos.start, pos.end);
+      const source = SOURCES.find((s) => s.channel === channel) || SOURCES[0];
+      const kind = source.rules === 'address' ? addressStatus(text) : findMatch(text);
+      const header = kind ? buildHeader(text, kind) : '';
+      const message = kind
+        ? buildMessage({ id, text }, header, channel, kind)
+        : text;
+
+      return Response.json({ ok: true, channel, id, text, kind, header, message });
     }
 
     const results = [];
@@ -270,7 +276,7 @@ export class Checker {
       if (!kind) continue; // после правки пост больше не подходит под правила
 
       const header = buildUpdateHeader(buildHeader(text, kind));
-      const message = buildMessage({ id: pos.id, text }, header, source.channel);
+      const message = buildMessage({ id: pos.id, text }, header, source.channel, kind);
 
       if (mode === 'dry') {
         updates.push({ channel: source.channel, id: pos.id, header });
@@ -398,7 +404,7 @@ export class Checker {
       }
 
       const header = buildHeader(text, kind);
-      const message = buildMessage({ id: pos.id, text }, header, source.channel);
+      const message = buildMessage({ id: pos.id, text }, header, source.channel, kind);
 
       if (mode === 'dry') {
         sent.push({ channel: source.channel, id: pos.id, header });
@@ -679,15 +685,112 @@ function buildUpdateHeader(header) {
   return header + ' (оновлено)';
 }
 
-function buildMessage(post, header, channel) {
+// --- Выжимка по своей очереди -------------------------------------------
+// В графиках перечислены все очереди, а нужна одна. Достаём блок своей:
+// «🔹 Черга 1.2» и следующие за ним интервалы времени.
+const TIME_LINE_RE = /^\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2}$/u;
+const NEXT_QUEUE_RE = /^(?:черга\s*)?\d[.,]\d\b/u;
+
+function normalizeQueueLine(line) {
+  return line.toLowerCase().replace(/^[^\p{L}\d]+/u, '').trim();
+}
+
+function extractQueueBlock(text, target = QUEUE_NAME) {
+  return extractQueueList(text, target) || extractQueueProse(text, target);
+}
+
+// Формат «по предложениям»: «з 00:00 до 04:00 застосовуються відключення
+// черг 1.2 та 2.2» — время стоит перед названием очереди.
+function extractQueueProse(text, target) {
+  const targetRe = new RegExp(
+    '(?:^|[^\\d])' + target.replace('.', '[.,]') + '(?!\\d)',
+    'u'
+  );
+  const timeRe = /(?:з\s*)?(\d{1,2}[:.]\d{2})\s*(?:до|[-–—])\s*(\d{1,2}[:.]\d{2})/gu;
+
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\n+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const times = [];
+  for (const sentence of sentences) {
+    if (!targetRe.test(sentence.toLowerCase())) continue;
+    timeRe.lastIndex = 0;
+    let m;
+    while ((m = timeRe.exec(sentence)) !== null) {
+      times.push(`${m[1]}-${m[2]}`);
+    }
+  }
+
+  if (!times.length) return null;
+  return [`🔹 Черга ${target}`, ...times.map((t) => `🔴 ${t}`)].join('\n');
+}
+
+function extractQueueList(text, target = QUEUE_NAME) {
+  const targetRe = new RegExp(
+    '^(?:черга\\s*)?' + target.replace('.', '[.,]') + '\\b',
+    'u'
+  );
+  const lines = text.split('\n').map((l) => l.trim()).filter(Boolean);
+
+  let start = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (targetRe.test(normalizeQueueLine(lines[i]))) {
+      start = i;
+      break;
+    }
+  }
+  if (start === -1) return null;
+
+  const times = [];
+
+  // Время может стоять в самой строке: «Черга 1.2: 15:00-23:30»
+  const inline = normalizeQueueLine(lines[start]).split(':').slice(1).join(':').trim();
+  if (inline) {
+    inline.split(/[,;]/).map((s) => s.trim()).filter(Boolean).forEach((part) => {
+      if (TIME_LINE_RE.test(part)) times.push(part);
+    });
+  }
+
+  for (let i = start + 1; i < lines.length; i++) {
+    const norm = normalizeQueueLine(lines[i]);
+    if (NEXT_QUEUE_RE.test(norm)) break;
+
+    if (TIME_LINE_RE.test(norm)) {
+      times.push(norm);
+      continue;
+    }
+
+    const parts = norm.split(/[,;]/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length && parts.every((p) => TIME_LINE_RE.test(p))) {
+      times.push(...parts);
+      continue;
+    }
+
+    if (times.length) break; // после интервалов пошёл посторонний текст
+  }
+
+  if (!times.length) return null;
+
+  return [`🔹 Черга ${target}`, ...times.map((t) => `🔴 ${t}`)].join('\n');
+}
+
+function buildMessage(post, header, channel, kind) {
+  let body = post.text;
+  if (kind === 'queue') {
+    const block = extractQueueBlock(post.text, QUEUE_NAME);
+    if (block) body = block;
+  }
+
   const url = `https://t.me/${channel}/${post.id}`;
-  const text = `${header}\n\n${post.text}\n\n${url}`;
+  const text = `${header}\n\n${body}\n\n${url}`;
   if (text.length <= MAX_LEN) return text;
 
   const tail = `\n\n${url}`;
   const head = `${header}\n\n`;
   const keep = MAX_LEN - head.length - tail.length - 2;
-  return `${head}${post.text.slice(0, Math.max(keep, 0)).trim()}\n…${tail}`;
+  return `${head}${body.slice(0, Math.max(keep, 0)).trim()}\n…${tail}`;
 }
 
 async function sendTelegram(env, text, chatId) {
@@ -782,8 +885,43 @@ function selftest() {
     return { text: base.slice(0, 40), expected, got, ok: got === expected };
   });
 
-  return { filters, signatures, headers, edits };
+  const blocks = SELFTEST_BLOCK_CASES.map(([text, expected]) => {
+    const got = extractQueueBlock(text, '1.2');
+    return {
+      text: text.split('\n')[0].slice(0, 45),
+      expected: expected ? expected.replace(/\n/g, ' / ') : null,
+      got: got ? got.replace(/\n/g, ' / ') : null,
+      ok: got === expected,
+    };
+  });
+
+  return { filters, signatures, headers, edits, blocks };
 }
+
+// Выжимка блока своей очереди из графика.
+const SELFTEST_BLOCK_CASES = [
+  [
+    '📢 Шановні споживачі! 05 ГРУДНЯ діятимуть наступні черги:\n' +
+      '🔹 Черга 1.1\n12:30-20:30\n\n🔹 Черга 1.2\n12:30-20:30\n\n🔹 Черга 2.1\n10:00-20:30',
+    '🔹 Черга 1.2\n🔴 12:30-20:30',
+  ],
+  [
+    '1.1\n00:00-01:00\n04:30-11:30\n\n1.2\n00:00-01:00\n04:30-11:30\n\n2.1\n00:00-04:00',
+    '🔹 Черга 1.2\n🔴 00:00-01:00\n🔴 04:30-11:30',
+  ],
+  [
+    'Графік на 05 ГРУДНЯ\nЧерга 1.2: 15:00-23:30\nЧерга 2.1: 10:00-18:00',
+    '🔹 Черга 1.2\n🔴 15:00-23:30',
+  ],
+  [
+    'Повідомляємо про планові роботи у м. ЖОВТІ ВОДИ',
+    null,
+  ],
+  [
+    'Повідомляємо про зміни в ГПВ 07 ГРУДНЯ, за розпорядженням диспетчерського центру НЕК "Укренерго", з 00:00 до 04:00 додатково застосовуються відключення черг 1.2 та 2.2. З 04:00 до 08:00 - черг 4.1 та 4.2',
+    '🔹 Черга 1.2\n🔴 00:00-04:00',
+  ],
+];
 
 // Шапка обновления при правке поста.
 const SELFTEST_EDIT_CASES = [

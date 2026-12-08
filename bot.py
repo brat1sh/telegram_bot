@@ -483,7 +483,8 @@ def extract_queue_list(text: str, target: str = QUEUE_NAME) -> str | None:
 
     if not times:
         return None
-    return "\n".join([f"🔹 Черга {target}"] + [f"🔴 {t}" for t in times])
+    # Заголовок уже содержит номер очереди — здесь только время.
+    return "\n".join(f"🔴 {t}" for t in times)
 
 
 def extract_queue_prose(text: str, target: str = QUEUE_NAME) -> str | None:
@@ -503,7 +504,8 @@ def extract_queue_prose(text: str, target: str = QUEUE_NAME) -> str | None:
 
     if not times:
         return None
-    return "\n".join([f"🔹 Черга {target}"] + [f"🔴 {t}" for t in times])
+    # Заголовок уже содержит номер очереди — здесь только время.
+    return "\n".join(f"🔴 {t}" for t in times)
 
 
 def extract_queue_block(text: str, target: str = QUEUE_NAME) -> str | None:

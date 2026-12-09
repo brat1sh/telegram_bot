@@ -42,6 +42,13 @@ QUEUE_PATTERNS = (
     re.compile(r"черг\w*\s*1[-–]2"),
 )
 
+# Графики всегда содержат интервалы времени. Без них упоминание «черги 1.2»
+# в списке адресов («…відключатимуться за графіком черги 1.2») — не график.
+TIME_RANGE_ANY_RE = re.compile(
+    r"(\d{1,2}[:.]\d{2}\s*[-–—]\s*\d{1,2}[:.]\d{2})"
+    r"|(\d{1,2}[:.]\d{2}\s*до\s*\d{1,2}[:.]\d{2})"
+)
+
 # Экстренные отключения касаются всего города, а не отдельной очереди,
 # поэтому у них своё правило: слово «екстрен» И упоминание своего города.
 # Канал пишет такие посты по разным городам, иначе придут чужие.
@@ -310,10 +317,11 @@ def find_match(text: str) -> Match | None:
     """
     haystack = text.casefold()
 
-    for pattern in QUEUE_PATTERNS:
-        found = pattern.search(haystack)
-        if found:
-            return Match(kind="queue", reason=f"очередь «{found.group(0)}»")
+    if TIME_RANGE_ANY_RE.search(haystack):
+        for pattern in QUEUE_PATTERNS:
+            found = pattern.search(haystack)
+            if found:
+                return Match(kind="queue", reason=f"очередь «{found.group(0)}»")
 
     if is_own_address(haystack) and (
         any(re.search(pattern, haystack) for pattern in CITY_PATTERNS)

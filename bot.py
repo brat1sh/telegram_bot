@@ -67,6 +67,45 @@ EMERGENCY_ACTION_RE = re.compile(
 EMERGENCY_HEADLINE_CHARS = 15
 EMERGENCY_ACTION_WINDOW = 60
 
+# --- Аварийные отключения электроэнергии ---------------------------------
+# «Значна частина міста знеструмлена через технологічне порушення…» —
+# это не «екстрені відключення» по команде Укренерго, а локальная авария.
+# Слов про отключение может не быть вовсе, поэтому ловим признаки
+# обесточивания: «знеструмлена», «без світла», «відсутнє електропостачання».
+BLACKOUT_PATTERNS = (
+    re.compile(r"знеструмл\w*"),
+    re.compile(
+        r"без\s+(?:електроенерг\w*|електропостачан\w*|світл\w*|напруг\w*|струму)"
+    ),
+    re.compile(
+        r"(?:відсутн\w*|немає?|нема)\s+"
+        r"(?:електроенерг\w*|електропостачан\w*|світл\w*|напруг\w*)"
+    ),
+    re.compile(
+        r"(?:електроенерг\w*|електропостачан\w*)\s+"
+        r"(?:відсутн\w*|немає?|припинено|припинені|припинена|припинили|"
+        r"відключено|відключені|відключена|відключили)"
+    ),
+    re.compile(
+        r"(?:відключен\w*|обмежен\w*)\s+(?:подач\w*\s+)?"
+        r"(?:електроенерг\w*|електропостачан\w*|світл\w*|напруг\w*)"
+    ),
+    re.compile(
+        r"(?:відключено|відключені|відключена|відключений|відключили|"
+        r"припинено|припинені|припинена|припинили)\s+(?:подач\w*\s+)?"
+        r"(?:електроенерг\w*|електропостачан\w*|світл\w*|напруг\w*)"
+    ),
+    re.compile(
+        r"аварійн\w*\s+(?:\w+\s+){0,2}відключен\w*\s+"
+        r"(?:електроенерг\w*|електропостачан\w*|світл\w*|напруг\w*)"
+    ),
+    re.compile(
+        r"(?:пошкоджен\w*|обрив\w*|аварі\w*)(?:\s+\w+){0,3}\s+"
+        r"(?:електромереж\w*|електропостачан\w*|електроліні\w*|підстанц\w*|"
+        r"ліні\w*\s+електропередач\w*)"
+    ),
+)
+
 # --- Режим ГПВ -----------------------------------------------------------
 # «застосовується / скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого
 # розпорядження» касается всех очередей сразу, поэтому шлём независимо
@@ -99,8 +138,10 @@ REGION_PATTERNS = (
 )
 
 # Как в тексте выглядит упоминание любого города: «м. ДНІПРО», «для міста ...».
+# Заглавная буква названия обязательна, иначе «міста знеструмлена»
+# принималось бы за упоминание города.
 ANY_CITY_PATTERN = re.compile(
-    r"(?:м\.|міст[оаі]|город[ае]?)\s*[А-ЯІЇЄҐA-Z]", re.IGNORECASE
+    r"(?:[Мм]\.|[Мм]іст[оаі]|[Гг]ород[ае]?)\s*[А-ЯІЇЄҐA-Z]"
 )
 
 # Заголовок каждого сообщения собирается из текста поста:
@@ -114,6 +155,7 @@ HEADER_CHANGES = f"Зміни в черзі {QUEUE_NAME}"
 HEADER_SCHEDULE_CANCELLED = "Скасування графіка"
 HEADER_EMERGENCY = "Екстрені відключення"
 HEADER_EMERGENCY_CANCELLED = "Скасування екстрених відключень"
+HEADER_BLACKOUT = "Аварійне відключення"
 HEADER_GVP_CANCELLED = "Скасування графіків погодинних відключень"
 HEADER_GVP_APPLIED = "Застосування графіків погодинних відключень"
 HEADER_ADDRESS = f"Ваша адреса — {ADDRESS_TEXT}"
@@ -329,29 +371,64 @@ def find_match(text: str) -> Match | None:
     ):
         return Match(kind="address", reason=f"адрес {ADDRESS_TEXT}")
 
-    if not is_emergency_announcement(haystack):
-        return gvp_match(haystack)
+    if is_emergency_announcement(haystack):
+        if any(re.search(pattern, haystack) for pattern in CITY_PATTERNS):
+            return Match(
+                kind="emergency_city",
+                reason=f"экстренное отключение, {CITY_NAME}",
+            )
+
+        if any(re.search(pattern, haystack) for pattern in REGION_PATTERNS):
+            return Match(
+                kind="emergency_region",
+                reason="экстренное отключение по всей области",
+            )
+
+        # Город в тексте не назван вообще — значит, объявление общее.
+        if not ANY_CITY_PATTERN.search(text):
+            return Match(
+                kind="emergency_region",
+                reason="экстренное отключение без указания города (общее)",
+            )
+
+        # Экстренное отключение по чужому городу — не наше дело.
+        return None
+
+    gvp = gvp_match(haystack)
+    if gvp:
+        return gvp
+
+    return blackout_match(text)
+
+
+def blackout_match(text: str) -> Match | None:
+    """Локальная авария с обесточиванием: свой город, область или без города.
+
+    «Значна частина міста знеструмлена через технологічне порушення…»
+    Объявления по чужому городу (Дніпро, Павлоград) пропускаем.
+    """
+    haystack = text.casefold()
+    if not any(pattern.search(haystack) for pattern in BLACKOUT_PATTERNS):
+        return None
 
     if any(re.search(pattern, haystack) for pattern in CITY_PATTERNS):
         return Match(
-            kind="emergency_city",
-            reason=f"экстренное отключение, {CITY_NAME}",
+            kind="blackout_city",
+            reason=f"аварийное отключение, {CITY_NAME}",
         )
 
     if any(re.search(pattern, haystack) for pattern in REGION_PATTERNS):
         return Match(
-            kind="emergency_region",
-            reason="экстренное отключение по всей области",
+            kind="blackout_region",
+            reason="аварийное отключение по всей области",
         )
 
-    # Город в тексте не назван вообще — значит, объявление общее.
     if not ANY_CITY_PATTERN.search(text):
         return Match(
-            kind="emergency_region",
-            reason="экстренное отключение без указания города (общее)",
+            kind="blackout_region",
+            reason="аварийное отключение без указания города (общее)",
         )
 
-    # Экстренное отключение по чужому городу — не наше дело.
     return None
 
 
@@ -422,6 +499,10 @@ def build_header(post: Post, match: Match) -> str:
 
     if match.kind in ("gvp_cancelled", "gvp_applied"):
         return f"{HEADER_ICON} {gvp_header(match.kind)}"
+
+    if match.kind in ("blackout_city", "blackout_region"):
+        scope = CITY_NAME if match.kind == "blackout_city" else "вся область"
+        return f"{HEADER_ICON} {HEADER_BLACKOUT} — {scope}"
 
     if match.kind in ("queue", "address"):
         if match.kind == "address":

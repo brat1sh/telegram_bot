@@ -2,8 +2,8 @@
  * Мониторинг Telegram-каналов для очереди 1.2 и своего адреса.
  *
  * Источники:
- *   cek_info — графики очередей, экстренные отключения и адрес;
- *   zhv_rada — только упоминания своего адреса (міськрада).
+ *   cek_info — графики очередей, экстренные и аварийные отключения, адрес;
+ *   zhv_rada — свой адрес и аварийные отключения электроэнергии (міськрада).
  *
  * Состояние — Durable Object (строгая согласованность), отдельный
  * last_seen для каждого канала. Проверки выполняются последовательно.
@@ -20,8 +20,8 @@
 
 const SOURCES = [
   { channel: 'cek_info', rules: 'full' },      // очередь + адрес + экстренные
-  { channel: 'zhv_rada', rules: 'address' },   // только свой адрес
-  { channel: 'evkdpua', rules: 'address' },    // только свой адрес (водоканал)
+  { channel: 'zhv_rada', rules: 'address' },   // свой адрес + аварийные отключения
+  { channel: 'evkdpua', rules: 'address' },    // свой адрес + аварийные отключения
 ];
 
 const ICON = '⚡️';
@@ -32,6 +32,7 @@ const HEADER_CHANGES = 'Зміни в черзі ' + QUEUE_NAME;
 const HEADER_SCHEDULE_CANCELLED = 'Скасування графіка';
 const HEADER_EMERGENCY = 'Екстрені відключення';
 const HEADER_EMERGENCY_CANCELLED = 'Скасування екстрених відключень';
+const HEADER_BLACKOUT = 'Аварійне відключення';
 const HEADER_GVP_CANCELLED = 'Скасування графіків погодинних відключень';
 const HEADER_GVP_APPLIED = 'Застосування графіків погодинних відключень';
 const ADDRESS_TEXT = 'Михайла Грушевського 80';
@@ -62,6 +63,22 @@ const EMERGENCY_ACTION_RE = /(застосов|введен|впровадж|з�
 const EMERGENCY_HEADLINE_CHARS = 15;
 const EMERGENCY_ACTION_WINDOW = 60;
 
+// --- Аварийные отключения электроэнергии ---------------------------------
+// «Значна частина міста знеструмлена через технологічне порушення…» —
+// это не «екстрені відключення» по команде Укренерго, а локальная авария.
+// Слов про отключение может не быть вовсе, поэтому ловим признаки
+// обесточивания: «знеструмлена», «без світла», «відсутнє електропостачання».
+const BLACKOUT_RES = [
+  /знеструмл\p{L}*/u,
+  /без\s+(?:електроенерг\p{L}*|електропостачан\p{L}*|світл\p{L}*|напруг\p{L}*|струму)/u,
+  /(?:відсутн\p{L}*|немає?|нема)\s+(?:електроенерг\p{L}*|електропостачан\p{L}*|світл\p{L}*|напруг\p{L}*)/u,
+  /(?:електроенерг\p{L}*|електропостачан\p{L}*)\s+(?:відсутн\p{L}*|немає?|припинено|припинені|припинена|припинили|відключено|відключені|відключена|відключили)/u,
+  /(?:відключен\p{L}*|обмежен\p{L}*)\s+(?:подач\p{L}*\s+)?(?:електроенерг\p{L}*|електропостачан\p{L}*|світл\p{L}*|напруг\p{L}*)/u,
+  /(?:відключено|відключені|відключена|відключений|відключили|припинено|припинені|припинена|припинили)\s+(?:подач\p{L}*\s+)?(?:електроенерг\p{L}*|електропостачан\p{L}*|світл\p{L}*|напруг\p{L}*)/u,
+  /аварійн\p{L}*\s+(?:\p{L}+\s+){0,2}відключен\p{L}*\s+(?:електроенерг\p{L}*|електропостачан\p{L}*|світл\p{L}*|напруг\p{L}*)/u,
+  /(?:пошкоджен\p{L}*|обрив\p{L}*|аварі\p{L}*)(?:\s+\p{L}+){0,3}\s+(?:електромереж\p{L}*|електропостачан\p{L}*|електроліні\p{L}*|підстанц\p{L}*|ліні\p{L}*\s+електропередач\p{L}*)/u,
+];
+
 // --- Режим ГПВ -----------------------------------------------------------
 // Объявления «застосовується / скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ
 // до окремого розпорядження» касаются всех очередей сразу, поэтому их шлём
@@ -81,7 +98,9 @@ const REGION_RES = [
   /в\s+межах\s+області/u,
   /дніпропетровськ\p{L}*\s+област/u,
 ];
-const ANY_CITY_RE = /(?:м\.|міст[оаі]|город[ае]?)\s*[А-ЯІЇЄҐA-Z]/i;
+// Заглавная буква названия города обязательна, иначе «міста знеструмлена»
+// принималось бы за упоминание города.
+const ANY_CITY_RE = /(?:[Мм]\.|[Мм]іст[оаі]|[Гг]ород[ае]?)\s*[А-ЯІЇЄҐA-Z]/;
 
 // --- Адрес ---------------------------------------------------------------
 // Дом 80 считается совпавшим и при точном номере, и внутри диапазона
@@ -199,7 +218,7 @@ export class Checker {
 
       const text = extractText(html, pos.start, pos.end);
       const source = SOURCES.find((s) => s.channel === channel) || SOURCES[0];
-      const kind = source.rules === 'address' ? addressStatus(text) : findMatch(text);
+      const kind = matchForSource(source, text);
       const header = kind ? buildHeader(text, kind) : '';
       const message = kind
         ? buildMessage({ id, text }, header, channel, kind)
@@ -277,7 +296,7 @@ export class Checker {
       entry.sig = signature;
       dirty = true;
 
-      const kind = source.rules === 'address' ? addressStatus(text) : findMatch(text);
+      const kind = matchForSource(source, text);
       if (!kind) continue; // после правки пост больше не подходит под правила
 
       const header = buildUpdateHeader(buildHeader(text, kind));
@@ -396,9 +415,7 @@ export class Checker {
 
     for (const pos of fresh) {
       const text = extractText(html, pos.start, pos.end);
-      const kind = source.rules === 'address'
-        ? addressStatus(text)
-        : findMatch(text);
+      const kind = matchForSource(source, text);
       if (!kind) continue;
 
       const signature = signatureOf(text);
@@ -619,14 +636,37 @@ function findMatch(text) {
   const addr = addressStatus(text);
   if (addr && (CITY_RE.test(low) || !ANY_CITY_RE.test(text))) return addr;
 
-  if (!isEmergencyAnnouncement(low)) {
-    const gvp = gvpStatus(low);
-    return gvp || null;
+  if (isEmergencyAnnouncement(low)) {
+    if (CITY_RE.test(low)) return 'emergency_city';
+    if (REGION_RES.some((re) => re.test(low))) return 'emergency_region';
+    if (!ANY_CITY_RE.test(text)) return 'emergency_region';
+    return null;
   }
-  if (CITY_RE.test(low)) return 'emergency_city';
-  if (REGION_RES.some((re) => re.test(low))) return 'emergency_region';
-  if (!ANY_CITY_RE.test(text)) return 'emergency_region';
+
+  const gvp = gvpStatus(low);
+  if (gvp) return gvp;
+
+  return blackoutStatus(text);
+}
+
+// Локальная авария с обесточиванием: свой город, вся область или без города.
+// Объявления по чужому городу (Дніпро, Павлоград) пропускаем.
+function blackoutStatus(text) {
+  const low = text.toLowerCase();
+  if (!BLACKOUT_RES.some((re) => re.test(low))) return null;
+  if (CITY_RE.test(low)) return 'blackout_city';
+  if (REGION_RES.some((re) => re.test(low))) return 'blackout_region';
+  if (!ANY_CITY_RE.test(text)) return 'blackout_region';
   return null;
+}
+
+// Для каналов с правилом «только адрес» дополнительно ловим аварийные
+// отключения электроэнергии: они важны всем жителям города.
+function matchForSource(source, text) {
+  if (source.rules === 'address') {
+    return addressStatus(text) || blackoutStatus(text);
+  }
+  return findMatch(text);
 }
 
 function gvpStatus(low) {
@@ -670,6 +710,11 @@ function buildHeader(postText, kind) {
 
   if (kind === 'gvp_cancelled') return `${ICON} ${HEADER_GVP_CANCELLED}`;
   if (kind === 'gvp_applied') return `${ICON} ${HEADER_GVP_APPLIED}`;
+
+  if (kind === 'blackout_city' || kind === 'blackout_region') {
+    const scope = kind === 'blackout_city' ? CITY_NAME : 'вся область';
+    return `${ICON} ${HEADER_BLACKOUT} — ${scope}`;
+  }
 
   if (kind === 'queue' || kind === 'address' || kind === 'street') {
     let header = HEADER_SCHEDULE;
@@ -866,6 +911,10 @@ const SELFTEST_CASES = [
   ['📢 Шановні споживачі‼️ Повідомляємо про застосування ГРАФІКА ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого розпорядження диспетчерського центру НЕК "Укренерго"‼️', 'gvp_applied'],
   ['📢 Шановні споживачі‼️ Повідомляємо, що за розпорядженням диспетчерського центру НЕК "Укренерго", 05 ГРУДНЯ діятимуть наступні черги: 1.2 08:00-12:00', 'queue'],
   ['Шановні мешканці м. ЖОВТІ ВОДИ! Застосовуються ЕКСТРЕНІ АВАРІЙНІ ВІДКЛЮЧЕННЯ!', 'emergency_city'],
+  ['📢 Шановні мешканці м. ЖОВТІ ВОДИ‼️ Повідомляємо, що значна частина міста знеструмлена через технологічне порушення, спричинене діями сторонньої організації.', 'blackout_city'],
+  ['📢 Шановні мешканці м. ПАВЛОГРАД‼️ Значна частина міста знеструмлена через технологічне порушення.', null],
+  ['Шановні мешканці! Частина міста залишилася без електроенергії через пошкодження електромереж.', 'blackout_region'],
+  ['Для уникнення припинення електропостачання споживач має звернутися до оператора системи розподілу.', null],
   ['📢 Шановні споживачі‼️ Повідомляємо, що 10 ГРУДНЯ з 00:00 будинки за адресами: вул. Геологічна: 1-16, тимчасово відключатимуться за графіком черги 1.2.', null],
   ['черга 2.1 і 3.2', null],
 ];
@@ -949,6 +998,8 @@ const SELFTEST_HEADER_CASES = [
     '⚡️ Ваша адреса — Михайла Грушевського 80 на 2 ГРУДНЯ 📅'],
   ['Шановні споживачі! Застосовуються ЕКСТРЕНІ ВІДКЛЮЧЕННЯ!', 'emergency_region',
     '⚡️ Екстрені відключення — вся область'],
+  ['📢 Шановні мешканці м. ЖОВТІ ВОДИ‼️ Повідомляємо, що значна частина міста знеструмлена через технологічне порушення.', 'blackout_city',
+    '⚡️ Аварійне відключення — Жовті Води'],
 ];
 
 // Пары текстов: второй — репост первого (или нет).

@@ -123,10 +123,13 @@ const CHANGES_RE = /змін(?:и|ах|ами|ам)/u;
 const MAX_LEN = 4000;
 const LOG_LIMIT = 20;
 
-// Защита от повторов: если такой же текст уже уходил за последние 48 часов
-// (например, канал репостнул запись другого канала), второй раз не шлём.
+// Защита от повторов: если такой же текст уже уходил, второй раз не шлём.
+// Внутри одного канала хватит 48 часов, а репост из другого канала может
+// прийти позже (например, 4621 → 19850 пришёл через 51,5 часа) — между
+// каналами помним 7 дней.
 const SIGNATURE_WINDOW_HOURS = 48;
-const RECENT_LIMIT = 60;
+const CROSS_CHANNEL_WINDOW_HOURS = 168;
+const RECENT_LIMIT = 200;
 
 // --- Надёжность ----------------------------------------------------------
 const FETCH_TIMEOUT_MS = 10000;        // загрузка страницы канала
@@ -204,8 +207,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      const { filters, signatures, headers, edits, blocks } = selftest();
-      return Response.json({ ok: true, results: filters, signatures, headers, edits, blocks });
+      const { filters, signatures, headers, edits, blocks, duplicates } = selftest();
+      return Response.json({ ok: true, results: filters, signatures, headers, edits, blocks, duplicates });
     }
 
     if (mode === 'peek') {
@@ -244,17 +247,15 @@ export class Checker {
     return Response.json({ ok: true, results });
   }
 
-  async isDuplicate(signature) {
+  async isDuplicate(signature, channel) {
     const recent = (await this.storage.get('recent_hashes')) || [];
-    const now = Date.now();
-    const windowMs = SIGNATURE_WINDOW_HOURS * 3600 * 1000;
-    return recent.some((r) => r.h === signature && now - Date.parse(r.at) < windowMs);
+    return isDuplicateEntry(recent, signature, channel);
   }
 
   async rememberSignature(signature, channel, id) {
     const recent = (await this.storage.get('recent_hashes')) || [];
     recent.push({ h: signature, channel, id, at: new Date().toISOString() });
-    const cutoff = Date.now() - SIGNATURE_WINDOW_HOURS * 3600 * 1000;
+    const cutoff = Date.now() - CROSS_CHANNEL_WINDOW_HOURS * 3600 * 1000;
     const fresh = recent
       .filter((r) => Date.parse(r.at) >= cutoff)
       .slice(-RECENT_LIMIT);
@@ -419,7 +420,7 @@ export class Checker {
       if (!kind) continue;
 
       const signature = signatureOf(text);
-      const duplicate = await this.isDuplicate(signature);
+      const duplicate = await this.isDuplicate(signature, source.channel);
       if (duplicate) {
         skipped.push({ channel: source.channel, id: pos.id, reason: 'повтор' });
         continue;
@@ -593,6 +594,20 @@ function signatureOf(text) {
     hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return hash.toString(16) + ':' + normalized.length;
+}
+
+// Считается ли запись recent_hashes дублем: внутри одного канала окно
+// SIGNATURE_WINDOW_HOURS, между разными каналами (репост) —
+// CROSS_CHANNEL_WINDOW_HOURS.
+function isDuplicateEntry(recent, signature, channel, now = Date.now()) {
+  return (recent || []).some((r) => {
+    if (r.h !== signature) return false;
+    const ageMs = now - Date.parse(r.at);
+    const windowHours = r.channel === channel
+      ? SIGNATURE_WINDOW_HOURS
+      : CROSS_CHANNEL_WINDOW_HOURS;
+    return ageMs < windowHours * 3600 * 1000;
+  });
 }
 
 function addressStatus(text) {
@@ -954,7 +969,24 @@ function selftest() {
     };
   });
 
-  return { filters, signatures, headers, edits, blocks };
+  const now = Date.now();
+  const duplicates = SELFTEST_DUPLICATE_CASES.map(([hours, from, to, expected]) => {
+    const recent = [{
+      h: 'sig:1',
+      channel: from,
+      id: 1,
+      at: new Date(now - hours * 3600 * 1000).toISOString(),
+    }];
+    const got = isDuplicateEntry(recent, 'sig:1', to, now);
+    return {
+      text: `${hours} ч, ${from} → ${to}`,
+      expected: expected ? 'повтор' : 'новое',
+      got: got ? 'повтор' : 'новое',
+      ok: got === expected,
+    };
+  });
+
+  return { filters, signatures, headers, edits, blocks, duplicates };
 }
 
 // Выжимка блока своей очереди из графика.
@@ -1014,4 +1046,15 @@ const SELFTEST_SIGNATURE_CASES = [
    'Аварія по вул. Паркова, 11, 3 грудня. Тимчасово призупинено водопостачання.', false],
   ['Аварія по вул. Паркова, 11. Тимчасово призупинено водопостачання.',
    'Аварія по вул. Незалежна, 11. Тимчасово призупинено водопостачання.', false],
+];
+
+// Окна дедупликации: внутри одного канала 48 часов, между каналами 7 дней.
+// Реальный случай 4621 → 19850: тот же текст пришёл из другого канала
+// через 51,5 часа и раньше отправлялся повторно.
+const SELFTEST_DUPLICATE_CASES = [
+  [1, 'cek_info', 'cek_info', true],
+  [50, 'cek_info', 'cek_info', false],
+  [50, 'cek_info', 'zhv_rada', true],
+  [167, 'cek_info', 'zhv_rada', true],
+  [170, 'cek_info', 'zhv_rada', false],
 ];

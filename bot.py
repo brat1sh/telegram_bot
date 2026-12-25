@@ -106,6 +106,12 @@ BLACKOUT_PATTERNS = (
     ),
 )
 
+# Плановые и ремонтные работы — не авария: «у зв'язку з проведенням
+# ремонтних робіт … буде припинено подачу електроенергії за адресами».
+# Если в таком посте есть свой адрес, он всё равно уйдёт по правилу адреса.
+PLANNED_WORK_RE = re.compile(r"планов\w*|ремонтн\w*\s+робіт")
+EMERGENCY_WORD_RE = re.compile(r"(?:аварійн|екстрен)\w*")
+
 # --- Режим ГПВ -----------------------------------------------------------
 # «застосовується / скасовується ГРАФІК ПОГОДИННИХ ВІДКЛЮЧЕНЬ до окремого
 # розпорядження» касается всех очередей сразу, поэтому шлём независимо
@@ -408,6 +414,8 @@ def blackout_match(text: str) -> Match | None:
     Объявления по чужому городу (Дніпро, Павлоград) пропускаем.
     """
     haystack = text.casefold()
+    if PLANNED_WORK_RE.search(haystack) and not EMERGENCY_WORD_RE.search(haystack):
+        return None
     if not any(pattern.search(haystack) for pattern in BLACKOUT_PATTERNS):
         return None
 

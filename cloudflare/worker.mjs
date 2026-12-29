@@ -213,8 +213,8 @@ export class Checker {
     }
 
     if (mode === 'selftest') {
-      const { filters, signatures, headers, edits, blocks, duplicates } = selftest();
-      return Response.json({ ok: true, results: filters, signatures, headers, edits, blocks, duplicates });
+      const { filters, signatures, headers, edits, blocks, duplicates, schedules } = selftest();
+      return Response.json({ ok: true, results: filters, signatures, headers, edits, blocks, duplicates, schedules });
     }
 
     if (mode === 'peek') {
@@ -266,6 +266,21 @@ export class Checker {
       .filter((r) => Date.parse(r.at) >= cutoff)
       .slice(-RECENT_LIMIT);
     await this.storage.put('recent_hashes', fresh);
+  }
+
+  async isScheduleDuplicate(key, channel) {
+    const recent = (await this.storage.get('recent_schedules')) || [];
+    return isDuplicateEntry(recent, key, channel);
+  }
+
+  async rememberSchedule(key, channel, id) {
+    const recent = (await this.storage.get('recent_schedules')) || [];
+    recent.push({ h: key, channel, id, at: new Date().toISOString() });
+    const cutoff = Date.now() - CROSS_CHANNEL_WINDOW_HOURS * 3600 * 1000;
+    const fresh = recent
+      .filter((r) => Date.parse(r.at) >= cutoff)
+      .slice(-RECENT_LIMIT);
+    await this.storage.put('recent_schedules', fresh);
   }
 
   async rememberSentPost(channel, id, signature) {
@@ -321,6 +336,10 @@ export class Checker {
       }
 
       await this.clearFailure(source.channel, pos.id);
+      const scheduleKey = queueScheduleKey(text, kind);
+      if (scheduleKey) {
+        await this.rememberSchedule(scheduleKey, source.channel, pos.id);
+      }
       updates.push({ channel: source.channel, id: pos.id, header });
 
       const log = (await this.storage.get('sent_log')) || [];
@@ -432,6 +451,19 @@ export class Checker {
         continue;
       }
 
+      // «Графік на 29 ГРУДНЯ» и «Зміни в черзі 1.2 на 29 ГРУДНЯ» могут
+      // содержать одинаковые часы для нашей очереди, хотя тексты постов
+      // разные (изменения в других очередях). Второй раз не шлём.
+      const scheduleKey = queueScheduleKey(text, kind);
+      if (scheduleKey && await this.isScheduleDuplicate(scheduleKey, source.channel)) {
+        skipped.push({
+          channel: source.channel,
+          id: pos.id,
+          reason: 'такой же график уже отправлялся',
+        });
+        continue;
+      }
+
       const header = buildHeader(text, kind);
       const message = buildMessage({ id: pos.id, text }, header, source.channel, kind);
 
@@ -461,6 +493,9 @@ export class Checker {
       await this.clearFailure(source.channel, pos.id);
 
       await this.rememberSignature(signature, source.channel, pos.id);
+      if (scheduleKey) {
+        await this.rememberSchedule(scheduleKey, source.channel, pos.id);
+      }
       await this.rememberSentPost(source.channel, pos.id, signature);
       sent.push({ channel: source.channel, id: pos.id, header });
       const log = (await this.storage.get('sent_log')) || [];
@@ -614,6 +649,38 @@ function isDuplicateEntry(recent, signature, channel, now = Date.now()) {
       : CROSS_CHANNEL_WINDOW_HOURS;
     return ageMs < windowHours * 3600 * 1000;
   });
+}
+
+// Подпись графика для нашей очереди: дата + набор интервалов. Не зависит от
+// формулировки поста («Графік» / «Зміни в черзі 1.2») и от порядка интервалов.
+// Для отмены и постов без даты/блока возвращает null — их сравниваем как раньше.
+function normalizeQueueTime(token) {
+  const m = token.match(/^(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})$/u);
+  if (!m) return token.replace(/\s+/g, '');
+  const pad = (v) => v.padStart(2, '0');
+  return `${pad(m[1])}:${m[2]}-${pad(m[3])}:${m[4]}`;
+}
+
+function queueScheduleKey(text, kind) {
+  if (kind !== 'queue') return null;
+  const headline = text.slice(0, HEADLINE_CHARS).toLowerCase();
+  if (CANCEL_STEMS.some((stem) => headline.includes(stem))) return null;
+
+  const date = DATE_RE.exec(text.slice(0, HEADLINE_CHARS)) || DATE_RE.exec(text);
+  if (!date) return null;
+
+  const block = extractQueueBlock(text, QUEUE_NAME);
+  if (!block) return null;
+
+  const times = block
+    .split('\n')
+    .map((line) => line.replace(/^[^\d]+/u, '').trim())
+    .filter(Boolean)
+    .map(normalizeQueueTime)
+    .sort();
+  if (!times.length) return null;
+
+  return `${Number(date[1])} ${date[2].toLowerCase()}|${times.join(',')}`;
 }
 
 function addressStatus(text) {
@@ -995,7 +1062,19 @@ function selftest() {
     };
   });
 
-  return { filters, signatures, headers, edits, blocks, duplicates };
+  const schedules = SELFTEST_SCHEDULE_CASES.map(([a, b, expected]) => {
+    const keyA = queueScheduleKey(a, 'queue');
+    const keyB = queueScheduleKey(b, 'queue');
+    const same = keyA !== null && keyA === keyB;
+    return {
+      text: a.split('\n')[0].slice(0, 45) + ' ↔ ' + b.split('\n')[0].slice(0, 45),
+      expected: expected ? 'один график' : 'разные',
+      got: same ? 'один график' : 'разные',
+      ok: same === expected,
+    };
+  });
+
+  return { filters, signatures, headers, edits, blocks, duplicates, schedules };
 }
 
 // Выжимка блока своей очереди из графика.
@@ -1066,4 +1145,43 @@ const SELFTEST_DUPLICATE_CASES = [
   [50, 'cek_info', 'zhv_rada', true],
   [167, 'cek_info', 'zhv_rada', true],
   [170, 'cek_info', 'zhv_rada', false],
+];
+
+// Один и тот же график очереди 1.2 в разных постах (случай 4660 → 4661):
+// во втором посте изменились другие очереди, а наши часы остались прежними.
+const SELFTEST_SCHEDULE_CASES = [
+  [
+    '📢 Повідомляємо, що 29 ГРУДНЯ застосовуватимуться відключення:\n' +
+      '🔹 Черга 1.1\n08:00-11:30\n\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00\n\n' +
+      '🔹 Черга 2.1\n18:30-22:00',
+    '📢 Повідомляємо про зміни у ГПВ на 29 ГРУДНЯ:\n' +
+      '🔹 Черга 1.1\n18:30-20:00\n\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00\n\n' +
+      '🔹 Черга 2.1\n08:00-11:30\n18:30-22:00',
+    true,
+  ],
+  [
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n18:30-22:00\n08:00-11:30',
+    true,
+  ],
+  [
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-23:00',
+    false,
+  ],
+  [
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    '30 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    false,
+  ],
+  [
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    '29 ГРУДНЯ\n🔹 Черга 1.2\n8:00-11:30\n18:30-22:00',
+    true,
+  ],
+  [
+    '29 ГРУДНЯ скасовуються відключення\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    '29 ГРУДНЯ скасовуються відключення\n🔹 Черга 1.2\n08:00-11:30\n18:30-22:00',
+    false,
+  ],
 ];
